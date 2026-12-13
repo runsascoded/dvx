@@ -45,47 +45,6 @@ def _resolve_override(remote: tuple, any_remote: bool) -> list | None:
     return None
 
 
-def _kept_dvc_files(all_found: list[str], root, link_types: list[str]) -> list[str]:
-    """The kept-universe for cache safety (artifacts whose cache objects must be
-    preserved).
-
-    Excludes git-ignored `.dvc` (scratch under ``tmp/`` etc.) — but only under
-    ``reflink``/``copy`` cache types, where a scratch workspace file has its own
-    blocks, independent of the cache object. Under ``symlink``/``hardlink`` the
-    workspace file *is* the cache object, so an ignored artifact's objects must
-    stay kept or dropping a shared object would dangle its scratch copy. An unset
-    `cache.type` (``[]``) is DVC's default reflink/copy — safe to exclude.
-    """
-    if {t.lower() for t in link_types} & {"symlink", "hardlink"}:
-        return list(all_found)
-    return _without_ignored(all_found, root)
-
-
-def _without_ignored(paths: list[str], root) -> list[str]:
-    """Drop git-ignored paths from ``paths``.
-
-    So a scratch ``.dvc`` under an ignored dir (``tmp/``) isn't treated as a
-    kept artifact. Returns ``paths`` unchanged if git can't answer (not a repo,
-    git missing). ``git check-ignore`` echoes each ignored input verbatim.
-    """
-    if not paths:
-        return paths
-    import subprocess
-
-    try:
-        r = subprocess.run(
-            ["git", "check-ignore", "--stdin"],
-            input="\n".join(paths), cwd=root,
-            capture_output=True, text=True, check=False,
-        )
-    except OSError:
-        return paths
-    if r.returncode not in (0, 1):  # 128: not a git repo / error — keep all
-        return paths
-    ignored = {line for line in r.stdout.splitlines() if line}
-    return [p for p in paths if p not in ignored]
-
-
 @click.command("drop")
 @click.option("--allow-uncommitted", is_flag=True, help="Drop even when the `.dvc` is uncommitted/modified.")
 @click.option("--any-remote", is_flag=True, help="An object is backed up if ANY required remote holds it (default: all).")
@@ -121,7 +80,7 @@ def drop(
 
     from dvc.repo import Repo as DVCRepo
 
-    from dvx.cache import find_dvc_files
+    from dvx.cache import find_dvc_files, kept_dvc_files
     from dvx.drop import execute, plan
 
     if workspace_only and cache_only:
@@ -144,7 +103,7 @@ def drop(
     # symlink/hardlink cache type the exclusion is unsafe (scratch workspace
     # files share the cache object), so it's skipped. Explicit TARGETS are
     # unaffected (dropping an ignored path is the caller's choice).
-    all_dvc_files = _kept_dvc_files(find_dvc_files(None), root, cache_link_types())
+    all_dvc_files = kept_dvc_files(find_dvc_files(None), root, cache_link_types())
 
     try:
         plans = plan(

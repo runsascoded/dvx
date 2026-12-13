@@ -169,14 +169,27 @@ def _outs_at_rev(rev: str, repo_path: Path | None = None) -> ObjectMap:
 
 
 def _outs_in_workspace(repo_path: Path | None = None) -> ObjectMap:
-    """(key → size) for every ``outs`` entry of workspace ``.dvc`` files."""
+    """(key → size) for every ``outs`` entry of this checkout's ``.dvc`` files.
+
+    Discovery matches ``dvx drop``'s kept-universe (shared helpers in
+    ``dvx.cache``): nested git worktrees/submodules/repos are pruned (each is its
+    own DVC project with its own cache), and git-ignored scratch ``.dvc`` (e.g.
+    under ``tmp/``) are excluded under reflink/copy cache types. Without this a
+    stale scratch ``.dvc`` with an unexpandable ``.dir`` manifest would make
+    ``gc -w --safe`` fail closed (and nested checkouts would over-count the
+    workspace refset).
+    """
+    from pathlib import Path as _Path
+
+    from dvx.cache import find_dvc_files, kept_dvc_files
+    from dvx.gc import cache_link_types
+
     root = _repo_root(repo_path)
+    dvc_files = kept_dvc_files(find_dvc_files(None), root, cache_link_types())
     objects: ObjectMap = {}
-    for p in root.glob("**/*.dvc"):
-        if ".dvc/" in str(p) or not p.is_file():
-            continue
+    for dvc_file in dvc_files:
         try:
-            _collect_outs(p.read_text(), objects)
+            _collect_outs(_Path(dvc_file).read_text(), objects)
         except OSError:
             continue
     return objects

@@ -812,6 +812,48 @@ def find_dvc_files(
         return out
 
 
+def without_ignored(paths: list[str], root) -> list[str]:
+    """Drop git-ignored paths from ``paths``.
+
+    So a scratch ``.dvc`` under an ignored dir (``tmp/``) isn't treated as a
+    real artifact. Returns ``paths`` unchanged if git can't answer (not a repo,
+    git missing). ``git check-ignore`` echoes each ignored input verbatim.
+    """
+    if not paths:
+        return paths
+    import subprocess
+
+    try:
+        r = subprocess.run(
+            ["git", "check-ignore", "--stdin"],
+            input="\n".join(paths), cwd=root,
+            capture_output=True, text=True, check=False,
+        )
+    except OSError:
+        return paths
+    if r.returncode not in (0, 1):  # 128: not a git repo / error — keep all
+        return paths
+    ignored = {line for line in r.stdout.splitlines() if line}
+    return [p for p in paths if p not in ignored]
+
+
+def kept_dvc_files(all_found: list[str], root, link_types: list[str]) -> list[str]:
+    """The real artifact universe: ``.dvc`` files whose referenced cache objects
+    must be preserved (by ``dvx drop``'s shared-object check, ``gc``'s kept set,
+    and ``cache comm``'s workspace column).
+
+    Excludes git-ignored ``.dvc`` (scratch under ``tmp/`` etc.) — but only under
+    ``reflink``/``copy`` cache types, where a scratch workspace file has its own
+    blocks, independent of the cache object. Under ``symlink``/``hardlink`` the
+    workspace file *is* the cache object, so an ignored artifact's objects must
+    stay kept or deleting a shared object would dangle its scratch copy. An unset
+    ``cache.type`` (``[]``) is DVC's default reflink/copy — safe to exclude.
+    """
+    if {t.lower() for t in link_types} & {"symlink", "hardlink"}:
+        return list(all_found)
+    return without_ignored(all_found, root)
+
+
 def collect_dir_manifest_hashes(dvc_files: list[str]) -> tuple[list[str], int]:
     """Collect the ``.dir`` manifest keys for directory outputs.
 

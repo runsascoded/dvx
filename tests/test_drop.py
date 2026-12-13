@@ -523,19 +523,19 @@ class TestByteSizing:
 
 class TestKeptSetScope:
     def test_without_ignored_filters_ignored_dvc(self, repo):
-        """`_without_ignored` drops git-ignored `.dvc` paths, keeps the rest."""
-        from dvx.cli.drop import _without_ignored
+        """`without_ignored` drops git-ignored `.dvc` paths, keeps the rest."""
+        from dvx.cache import without_ignored
 
         (repo / ".gitignore").write_text("tmp/\n")
         (repo / "tmp").mkdir()
         (repo / "tmp" / "scratch.dvc").write_text("outs: []\n")
         paths = ["foo.txt.dvc", "tmp/scratch.dvc", "d.dvc"]
-        assert _without_ignored(paths, repo) == ["foo.txt.dvc", "d.dvc"]
+        assert without_ignored(paths, repo) == ["foo.txt.dvc", "d.dvc"]
 
     def test_kept_universe_guards_symlink_hardlink_cache(self, repo):
         """Git-ignored `.dvc` are excluded only under reflink/copy; symlink or
         hardlink cache types keep them (scratch workspace shares the object)."""
-        from dvx.cli.drop import _kept_dvc_files
+        from dvx.cache import kept_dvc_files
 
         (repo / ".gitignore").write_text("tmp/\n")
         (repo / "tmp").mkdir()
@@ -543,12 +543,12 @@ class TestKeptSetScope:
         found = ["foo.txt.dvc", "tmp/scratch.dvc"]
 
         # Default (unset) and reflink/copy → exclude the ignored scratch file.
-        assert _kept_dvc_files(found, repo, []) == ["foo.txt.dvc"]
-        assert _kept_dvc_files(found, repo, ["reflink", "copy"]) == ["foo.txt.dvc"]
+        assert kept_dvc_files(found, repo, []) == ["foo.txt.dvc"]
+        assert kept_dvc_files(found, repo, ["reflink", "copy"]) == ["foo.txt.dvc"]
         # symlink / hardlink → keep everything (dropping a shared object would
         # dangle the scratch symlink/hardlink).
-        assert _kept_dvc_files(found, repo, ["symlink"]) == found
-        assert _kept_dvc_files(found, repo, ["reflink", "hardlink"]) == found
+        assert kept_dvc_files(found, repo, ["symlink"]) == found
+        assert kept_dvc_files(found, repo, ["reflink", "hardlink"]) == found
 
     def test_unexpandable_kept_manifest_names_culprit(self, repo):
         """A kept `.dvc` with an unexpandable `.dir` keeps the cache closed, and

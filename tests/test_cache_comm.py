@@ -154,6 +154,44 @@ def test_ref_objects_unexpandable_when_manifest_nowhere(comm_repo):
     assert sorted(rs.objects) == sorted([keys["file"], keys["manifest"]])
 
 
+def test_ref_objects_workspace_excludes_ignored_scratch(comm_repo):
+    """A git-ignored scratch `.dvc` (under tmp/) with an unexpandable `.dir`
+    manifest is excluded from the workspace refset, so `gc -w --safe` does not
+    fail closed. Shares `dvx drop`'s kept-set exclusion (`cache.kept_dvc_files`).
+    """
+    repo, _remote, keys = comm_repo
+    (repo / ".gitignore").write_text("tmp/\n")
+    (repo / "tmp").mkdir()
+    ghost = "0" * 32 + ".dir"
+    (repo / "tmp" / "scratch.dvc").write_text(
+        f"outs:\n- md5: {ghost}\n  size: 1\n  nfiles: 1\n  path: scratch\n"
+    )
+    rs = ref_objects("workspace", repo_path=repo, remotes=["store"])
+    # The ignored scratch manifest never enters the refset, so nothing is
+    # unexpandable and the ghost key is absent.
+    assert rs.unexpandable == []
+    assert ghost not in rs.objects
+    # The real workspace artifacts remain fully referenced + expanded.
+    assert sorted(rs.objects) == sorted(keys.values())
+
+
+def test_ref_objects_workspace_prunes_nested_checkout(comm_repo):
+    """A `.dvc` inside a nested git checkout (own `.git`) is pruned from the
+    workspace refset — each nested repo is its own DVC project."""
+    repo, _remote, keys = comm_repo
+    nested = repo / "wt" / "inner"
+    nested.mkdir(parents=True)
+    (nested / ".git").write_text("gitdir: /nonexistent\n")
+    stray = "1" * 32 + ".dir"
+    (nested / "stray.dvc").write_text(
+        f"outs:\n- md5: {stray}\n  size: 1\n  nfiles: 1\n  path: stray\n"
+    )
+    rs = ref_objects("workspace", repo_path=repo, remotes=["store"])
+    assert rs.unexpandable == []
+    assert stray not in rs.objects
+    assert sorted(rs.objects) == sorted(keys.values())
+
+
 def test_compute_comm_patterns():
     a = {"k1": 10, "k2": 20}
     b = {"k2": 20, "k3": None}
