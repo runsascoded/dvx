@@ -21,7 +21,10 @@
 >   excluded from the kept-universe, so a stale scratch `.dvc` with an
 >   unexpandable manifest no longer pins the whole cache closed; and when the
 >   cache *is* kept for an unexpandable kept manifest, the reason names the
->   culprit `.dvc` + manifest.
+>   culprit `.dvc` + manifest. The exclusion is guarded: under a
+>   `symlink`/`hardlink` `cache.type` the scratch workspace file *is* the cache
+>   object, so ignored `.dvc` stay kept (an unset type is DVC's default
+>   reflink/copy — safe to exclude).
 > - **Deferred:** the real-data acceptance runs below (crashes/ctbk, gated on
 >   Ryan's typed go); the `-R ref`/`-m meta-only` cache-fetch helpers still
 >   single-remote (noted in the routing spec).

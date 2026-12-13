@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import click
 
-from dvx.gc import format_size
+from dvx.gc import cache_link_types, format_size
 
 
 def _resolve_override(remote: tuple, any_remote: bool) -> list | None:
@@ -43,6 +43,22 @@ def _resolve_override(remote: tuple, any_remote: bool) -> list | None:
     if default is None and not names:
         raise click.ClickException("no default remote configured (use -r NAME)")
     return None
+
+
+def _kept_dvc_files(all_found: list[str], root, link_types: list[str]) -> list[str]:
+    """The kept-universe for cache safety (artifacts whose cache objects must be
+    preserved).
+
+    Excludes git-ignored `.dvc` (scratch under ``tmp/`` etc.) — but only under
+    ``reflink``/``copy`` cache types, where a scratch workspace file has its own
+    blocks, independent of the cache object. Under ``symlink``/``hardlink`` the
+    workspace file *is* the cache object, so an ignored artifact's objects must
+    stay kept or dropping a shared object would dangle its scratch copy. An unset
+    `cache.type` (``[]``) is DVC's default reflink/copy — safe to exclude.
+    """
+    if {t.lower() for t in link_types} & {"symlink", "hardlink"}:
+        return list(all_found)
+    return _without_ignored(all_found, root)
 
 
 def _without_ignored(paths: list[str], root) -> list[str]:
@@ -122,11 +138,13 @@ def drop(
     if not dvc_files:
         raise click.ClickException(f"no .dvc files found for: {', '.join(targets)}")
     # The kept-universe (artifacts whose cache objects must be preserved)
-    # excludes git-ignored `.dvc` files: a stale scratch `.dvc` under an ignored
-    # dir (e.g. tmp/) must not pin the whole cache closed — and if its manifest
-    # is unexpandable it otherwise blocks every drop. Explicit TARGETS are
+    # normally excludes git-ignored `.dvc` files: a stale scratch `.dvc` under
+    # an ignored dir (e.g. tmp/) must not pin the whole cache closed — and if
+    # its manifest is unexpandable it otherwise blocks every drop. Under a
+    # symlink/hardlink cache type the exclusion is unsafe (scratch workspace
+    # files share the cache object), so it's skipped. Explicit TARGETS are
     # unaffected (dropping an ignored path is the caller's choice).
-    all_dvc_files = _without_ignored(find_dvc_files(None), root)
+    all_dvc_files = _kept_dvc_files(find_dvc_files(None), root, cache_link_types())
 
     try:
         plans = plan(

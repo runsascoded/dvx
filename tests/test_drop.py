@@ -532,6 +532,24 @@ class TestKeptSetScope:
         paths = ["foo.txt.dvc", "tmp/scratch.dvc", "d.dvc"]
         assert _without_ignored(paths, repo) == ["foo.txt.dvc", "d.dvc"]
 
+    def test_kept_universe_guards_symlink_hardlink_cache(self, repo):
+        """Git-ignored `.dvc` are excluded only under reflink/copy; symlink or
+        hardlink cache types keep them (scratch workspace shares the object)."""
+        from dvx.cli.drop import _kept_dvc_files
+
+        (repo / ".gitignore").write_text("tmp/\n")
+        (repo / "tmp").mkdir()
+        (repo / "tmp" / "scratch.dvc").write_text("outs: []\n")
+        found = ["foo.txt.dvc", "tmp/scratch.dvc"]
+
+        # Default (unset) and reflink/copy → exclude the ignored scratch file.
+        assert _kept_dvc_files(found, repo, []) == ["foo.txt.dvc"]
+        assert _kept_dvc_files(found, repo, ["reflink", "copy"]) == ["foo.txt.dvc"]
+        # symlink / hardlink → keep everything (dropping a shared object would
+        # dangle the scratch symlink/hardlink).
+        assert _kept_dvc_files(found, repo, ["symlink"]) == found
+        assert _kept_dvc_files(found, repo, ["reflink", "hardlink"]) == found
+
     def test_unexpandable_kept_manifest_names_culprit(self, repo):
         """A kept `.dvc` with an unexpandable `.dir` keeps the cache closed, and
         the skip reason names the offending `.dvc` and manifest (not a generic
