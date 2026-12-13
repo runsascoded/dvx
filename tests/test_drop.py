@@ -1,0 +1,308 @@
+"""Tests for ``dvx drop`` (`dvx.drop`) — free a live artifact's local bytes
+once a remote holds every object. See ``specs/drop-verified-local-copies.md``.
+
+Fixtures build a real git repo with a real DVX cache (via ``add_to_cache``, so
+object keys and ``.dir`` manifests are genuine) and inject a fake membership
+function in place of a live remote, so the safety contract is exercised without
+network or credentials.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from dvx.drop import (
+    _artifact_outs,
+    _cache_path,
+    _expand,
+    execute,
+    plan,
+)
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+
+def _init_repo(repo: Path) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@test")
+    _git(repo, "config", "user.name", "T")
+    (repo / ".dvc").mkdir()
+
+
+def _add_file(repo: Path, rel: str, text: str) -> None:
+    from dvx.cache import add_to_cache
+
+    p = repo / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+    add_to_cache(rel)
+
+
+def _add_dir(repo: Path, rel: str, files: dict[str, str]) -> None:
+    from dvx.cache import add_to_cache
+
+    d = repo / rel
+    d.mkdir(parents=True)
+    for name, text in files.items():
+        (d / name).write_text(text)
+    add_to_cache(rel)
+
+
+def _commit_dvc(repo: Path) -> None:
+    dvc = [str(p.relative_to(repo)) for p in repo.rglob("*.dvc") if ".dvc/" not in str(p)]
+    gi = [str(p.relative_to(repo)) for p in repo.rglob(".gitignore")]
+    _git(repo, "add", *dvc, *gi)
+    _git(repo, "commit", "-qm", "init")
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    """A committed repo with a clean file artifact and a clean dir artifact."""
+    r = tmp_path / "repo"
+    _init_repo(r)
+    monkeypatch.chdir(r)
+    _add_file(r, "foo.txt", "hello foo\n")
+    _add_dir(r, "d", {"a.txt": "alpha\n", "b.txt": "beta\n"})
+    _commit_dvc(r)
+    return r
+
+
+def _objects(repo: Path, *dvc: str) -> set:
+    """Expanded referenced-object set across the named ``.dvc`` files."""
+    top = set()
+    for f in dvc:
+        for o in _artifact_outs(repo / f):
+            top.add(o.top_key)
+    keys, _unexp = _expand(top, repo, [None])
+    return keys
+
+
+def _membership(present: set):
+    """A fake MembershipFn reporting exactly ``present`` as remote-held."""
+    present = set(present)
+
+    def fn(needed: set, remote) -> set:
+        return set(needed) & present
+
+    return fn
+
+
+def _all(repo: Path) -> list[str]:
+    return [str(p.relative_to(repo)) for p in repo.rglob("*.dvc") if ".dvc/" not in str(p)]
+
+
+# ─── clean drop ────────────────────────────────────────────────────────────────
+
+class TestCleanDrop:
+    def test_file_and_dir_drop_and_restore_paths(self, repo):
+        present = _objects(repo, "foo.txt.dvc", "d.dvc")
+        plans = plan(
+            ["foo.txt.dvc", "d.dvc"],
+            repo_path=repo, remotes=[None], membership_fn=_membership(present),
+            all_dvc_files=["foo.txt.dvc", "d.dvc"],
+        )
+        assert [(p.dvc_path, p.verdict) for p in plans] == [
+            ("foo.txt.dvc", "drop"),
+            ("d.dvc", "drop"),
+        ]
+        # The dir artifact references its manifest + both inner blobs (3 objects).
+        d_plan = next(p for p in plans if p.dvc_path == "d.dvc")
+        assert d_plan.total == 3
+
+        execute(plans, repo_path=repo)
+
+        # Workspace outputs gone, .dvc files kept, cache objects gone.
+        assert not (repo / "foo.txt").exists()
+        assert not (repo / "d").exists()
+        assert (repo / "foo.txt.dvc").is_file()
+        assert (repo / "d.dvc").is_file()
+        assert sorted(_cache_path(repo, k).exists() for k in present) == [False, False, False, False]
+
+    def test_workspace_only_keeps_cache(self, repo):
+        present = _objects(repo, "foo.txt.dvc")
+        plans = plan(
+            ["foo.txt.dvc"], repo_path=repo, remotes=[None],
+            membership_fn=_membership(present), workspace_only=True,
+            all_dvc_files=_all(repo),
+        )
+        (p,) = plans
+        assert (p.verdict, p.cache_keys) == ("drop", [])
+        execute(plans, repo_path=repo, workspace_only=True)
+        assert not (repo / "foo.txt").exists()
+        # The file's cache blob survives (workspace-only drop).
+        (blob,) = present
+        assert _cache_path(repo, blob).exists()
+
+    def test_cache_only_keeps_workspace(self, repo):
+        present = _objects(repo, "foo.txt.dvc")
+        plans = plan(
+            ["foo.txt.dvc"], repo_path=repo, remotes=[None],
+            membership_fn=_membership(present), cache_only=True,
+            all_dvc_files=["foo.txt.dvc"],
+        )
+        (p,) = plans
+        execute(plans, repo_path=repo, cache_only=True)
+        assert (repo / "foo.txt").is_file()
+        (blob,) = present
+        assert not _cache_path(repo, blob).exists()
+
+
+# ─── fail-closed skips ──────────────────────────────────────────────────────────
+
+class TestSkips:
+    def test_missing_object_skips_with_count(self, repo):
+        present = _objects(repo, "d.dvc")
+        drop_one = sorted(present)[0]
+        plans = plan(
+            ["d.dvc"], repo_path=repo, remotes=[None],
+            membership_fn=_membership(present - {drop_one}),
+            all_dvc_files=_all(repo),
+        )
+        (p,) = plans
+        assert p.verdict == "skip"
+        assert p.reason == "1 object(s) not in <default> (push first)"
+        # Nothing removed on a skip.
+        execute(plans, repo_path=repo)
+        assert (repo / "d").is_dir()
+
+    def test_modified_output_not_in_remote_skips(self, repo):
+        present = _objects(repo, "foo.txt.dvc")  # recorded version is backed up
+        (repo / "foo.txt").write_text("locally edited, never added\n")
+        plans = plan(
+            ["foo.txt.dvc"], repo_path=repo, remotes=[None],
+            membership_fn=_membership(present), all_dvc_files=_all(repo),
+        )
+        (p,) = plans
+        assert p.verdict == "skip"
+        assert p.reason == (
+            "foo.txt modified since last add "
+            "(current bytes not in remote; --discard-modified to force)"
+        )
+
+    def test_modified_output_older_version_in_remote_is_stale_drop(self, repo):
+        from dvx.run.hash import compute_md5
+
+        recorded = _objects(repo, "foo.txt.dvc")
+        (repo / "foo.txt").write_text("an older committed version\n")
+        current_key = compute_md5(repo / "foo.txt")
+        plans = plan(
+            ["foo.txt.dvc"], repo_path=repo, remotes=[None],
+            membership_fn=_membership(recorded | {current_key}),
+            all_dvc_files=["foo.txt.dvc"],
+        )
+        (p,) = plans
+        assert p.verdict == "stale"
+
+    def test_discard_modified_forces_drop(self, repo):
+        present = _objects(repo, "foo.txt.dvc")
+        (repo / "foo.txt").write_text("edited, nowhere else\n")
+        plans = plan(
+            ["foo.txt.dvc"], repo_path=repo, remotes=[None],
+            membership_fn=_membership(present), discard_modified=True,
+            all_dvc_files=["foo.txt.dvc"],
+        )
+        (p,) = plans
+        assert p.verdict == "stale"
+
+    def test_uncommitted_dvc_skips(self, repo, monkeypatch):
+        # Add a third artifact but leave its .dvc untracked (uncommitted).
+        _add_file(repo, "bar.txt", "bar\n")
+        present = _objects(repo, "bar.txt.dvc")
+        plans = plan(
+            ["bar.txt.dvc"], repo_path=repo, remotes=[None],
+            membership_fn=_membership(present), all_dvc_files=_all(repo),
+        )
+        (p,) = plans
+        assert p.verdict == "skip"
+        assert p.reason == ".dvc uncommitted or modified (--allow-uncommitted to override)"
+
+    def test_allow_uncommitted_overrides(self, repo):
+        _add_file(repo, "bar.txt", "bar\n")
+        present = _objects(repo, "bar.txt.dvc")
+        plans = plan(
+            ["bar.txt.dvc"], repo_path=repo, remotes=[None],
+            membership_fn=_membership(present), allow_uncommitted=True,
+            all_dvc_files=_all(repo),
+        )
+        (p,) = plans
+        assert p.verdict == "drop"
+
+    def test_unexpandable_manifest_skips(self, repo, monkeypatch):
+        # A .dvc whose dir manifest is absent from cache and unfetchable.
+        bogus = "deadbeef" * 4  # 32 hex
+        (repo / "ghost.dvc").write_text(
+            f"outs:\n- md5: {bogus}.dir\n  size: 1\n  nfiles: 1\n  path: ghost\n"
+        )
+        _git(repo, "add", "ghost.dvc")
+        _git(repo, "commit", "-qm", "ghost")
+        monkeypatch.setattr("dvx.cache._fetch_blob", lambda *a, **k: False)
+        plans = plan(
+            ["ghost.dvc"], repo_path=repo, remotes=[None],
+            membership_fn=_membership(set()), all_dvc_files=_all(repo),
+        )
+        (p,) = plans
+        assert p.verdict == "skip"
+        assert p.reason == f"unexpandable manifest (1): {bogus}.dir"
+
+
+# ─── shared cache object (clause 4) ─────────────────────────────────────────────
+
+class TestSharedCache:
+    def test_blob_shared_with_kept_artifact_survives(self, tmp_path, monkeypatch):
+        r = tmp_path / "repo"
+        _init_repo(r)
+        monkeypatch.chdir(r)
+        # d1 and d2 share an identical inner file → identical inner blob.
+        _add_dir(r, "d1", {"shared.txt": "SAME\n", "only1.txt": "one\n"})
+        _add_dir(r, "d2", {"shared.txt": "SAME\n", "only2.txt": "two\n"})
+        _commit_dvc(r)
+
+        shared_blob = _objects(r, "d1.dvc") & _objects(r, "d2.dvc")
+        assert len(shared_blob) == 1  # exactly the shared inner file
+
+        present = _objects(r, "d1.dvc")
+        plans = plan(
+            ["d1.dvc"], repo_path=r, remotes=[None],
+            membership_fn=_membership(present), all_dvc_files=_all(r),
+        )
+        (p,) = plans
+        assert p.verdict == "drop"
+        # The shared blob is NOT scheduled for cache deletion.
+        assert shared_blob.isdisjoint(set(p.cache_keys))
+
+        execute(plans, repo_path=r)
+        (shared,) = shared_blob
+        assert _cache_path(r, shared).exists()  # kept: d2 still links it
+        assert not (r / "d1").exists()
+        # d1's unique objects are gone.
+        for k in present - shared_blob:
+            assert not _cache_path(r, k).exists()
+
+    def test_kept_unexpandable_fails_cache_closed(self, tmp_path, monkeypatch):
+        r = tmp_path / "repo"
+        _init_repo(r)
+        monkeypatch.chdir(r)
+        _add_file(r, "foo.txt", "foo\n")
+        # A kept artifact with an unexpandable dir manifest.
+        bogus = "abad1dea" * 4
+        (r / "ghost.dvc").write_text(
+            f"outs:\n- md5: {bogus}.dir\n  size: 1\n  nfiles: 1\n  path: ghost\n"
+        )
+        _commit_dvc(r)
+        monkeypatch.setattr("dvx.cache._fetch_blob", lambda *a, **k: False)
+
+        present = _objects(r, "foo.txt.dvc")
+        plans = plan(
+            ["foo.txt.dvc"], repo_path=r, remotes=[None],
+            membership_fn=_membership(present), all_dvc_files=_all(r),
+        )
+        (p,) = plans
+        assert p.verdict == "drop"
+        assert p.cache_keys == []
+        assert p.reason.endswith("cache kept (a kept dir manifest is unexpandable)")

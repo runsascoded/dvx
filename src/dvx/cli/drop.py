@@ -1,0 +1,179 @@
+"""``dvx drop`` — free a live artifact's local bytes once a remote holds every
+object, keeping its ``.dvc`` so ``dvx pull`` restores it.
+
+Thin CLI over :mod:`dvx.drop`. Dry by default (prints the plan, touches
+nothing); ``-f`` executes. Fail-closed per artifact — see
+``specs/drop-verified-local-copies.md``.
+"""
+
+from __future__ import annotations
+
+import click
+
+from dvx.gc import format_size
+
+
+def _resolve_remotes(remote: tuple, any_remote: bool) -> list:
+    """Required-remote list (names; ``None`` = default remote)."""
+    try:
+        from dvc.repo import Repo as DVCRepo
+
+        with DVCRepo() as repo:
+            names = list(dict(repo.config.get("remote", {})))
+            default = repo.config.get("core", {}).get("remote")
+    except Exception:
+        names, default = [], None
+
+    if remote:
+        unknown = [r for r in remote if r not in names]
+        if unknown:
+            raise click.ClickException(f"unknown remote(s): {', '.join(unknown)}")
+        return list(remote)
+    if any_remote:
+        if not names:
+            raise click.ClickException("no remotes configured")
+        return list(names)
+    # Default remote (None resolves to core.remote inside dvc).
+    if default is None and not names:
+        raise click.ClickException("no default remote configured (use -r NAME)")
+    return [None]
+
+
+@click.command("drop")
+@click.option("--allow-uncommitted", is_flag=True, help="Drop even when the `.dvc` is uncommitted/modified.")
+@click.option("--any-remote", is_flag=True, help="An object is backed up if ANY required remote holds it (default: all).")
+@click.option("-C", "--cache-only", is_flag=True, help="Free only the cache objects, keep the workspace output.")
+@click.option("--discard-modified", is_flag=True, help="Drop a modified output whose current bytes are in no remote (lossy).")
+@click.option("-f", "--force", is_flag=True, help="Execute the drop (default is a dry run).")
+@click.option("-j", "--json", "as_json", is_flag=True, help="Machine-readable plan (objects, keys, sizes, skip reasons).")
+@click.option("-n", "--dry", is_flag=True, help="Dry run: print the plan and touch nothing (the default without -f).")
+@click.option("-r", "--remote", multiple=True, metavar="NAME", help="Remote(s) that must hold each object (repeatable; default: the default remote).")
+@click.option("-W", "--workspace-only", is_flag=True, help="Free only the workspace output, keep the cache objects.")
+@click.argument("targets", nargs=-1, required=True)
+def drop(
+    allow_uncommitted: bool,
+    any_remote: bool,
+    cache_only: bool,
+    discard_modified: bool,
+    force: bool,
+    as_json: bool,
+    dry: bool,
+    remote: tuple,
+    workspace_only: bool,
+    targets: tuple,
+) -> None:
+    """Free TARGETS' local bytes once a remote verifiably holds every object.
+
+    TARGETS are `.dvc` files, tracked output paths, or directories of either.
+    Each artifact is checked independently and dropped only if it is committed,
+    its workspace output matches the committed hash (or is itself backed up),
+    and every object it references is present in the required remote(s). The
+    `.dvc` file is left in place so `dvx pull TARGET` restores it.
+    """
+    from pathlib import Path
+
+    from dvc.repo import Repo as DVCRepo
+
+    from dvx.cache import find_dvc_files
+    from dvx.drop import execute, plan
+
+    if workspace_only and cache_only:
+        raise click.ClickException("--workspace-only and --cache-only are mutually exclusive")
+
+    try:
+        root = Path(DVCRepo.find_root())
+    except Exception as e:
+        raise click.ClickException(f"not in a dvx/dvc repo: {e}") from e
+
+    remotes = _resolve_remotes(remote, any_remote)
+
+    dvc_files = find_dvc_files(list(targets))
+    if not dvc_files:
+        raise click.ClickException(f"no .dvc files found for: {', '.join(targets)}")
+    all_dvc_files = find_dvc_files(None)
+
+    try:
+        plans = plan(
+            dvc_files,
+            repo_path=root,
+            remotes=remotes,
+            any_remote=any_remote,
+            allow_uncommitted=allow_uncommitted,
+            discard_modified=discard_modified,
+            workspace_only=workspace_only,
+            cache_only=cache_only,
+            all_dvc_files=all_dvc_files,
+        )
+    except Exception as e:
+        raise click.ClickException(str(e)) from e
+
+    executing = force and not dry
+    if executing:
+        execute(plans, repo_path=root, workspace_only=workspace_only, cache_only=cache_only)
+
+    if as_json:
+        _emit_json(plans, remotes=remotes, executed=executing)
+    else:
+        _emit_text(plans, remotes=remotes, executed=executing)
+
+
+def _emit_text(plans: list, *, remotes: list, executed: bool) -> None:
+    from dvx.drop import _remotes_label
+
+    where = _remotes_label(remotes)
+    verb_drop = "dropped" if executed else "would drop"
+    ws_total = cache_total = 0
+    for p in plans:
+        if p.dropped:
+            n = p.total
+            noun = "object" if n == 1 else "objects"
+            stale = " [stale]" if p.verdict == "stale" else ""
+            click.echo(
+                f"{verb_drop:<11} {p.dvc_path:<40} {n} {noun}  "
+                f"{format_size(p.workspace_bytes + p.cache_bytes):>10}  "
+                f"({where} ✓ {p.present}/{p.total}){stale}"
+            )
+            ws_total += p.workspace_bytes
+            cache_total += p.cache_bytes
+        else:
+            click.echo(f"{'skip':<11} {p.dvc_path:<40} {p.reason}")
+
+    if ws_total or cache_total:
+        verb_free = "freed" if executed else "would free"
+        click.echo(
+            f"{verb_free} {format_size(ws_total + cache_total)} "
+            f"(workspace {format_size(ws_total)}, cache {format_size(cache_total)})"
+        )
+    else:
+        click.echo("nothing to drop")
+
+
+def _emit_json(plans: list, *, remotes: list, executed: bool) -> None:
+    import json as _json
+
+    from dvx.drop import _remotes_label
+
+    out = {
+        "remotes": _remotes_label(remotes),
+        "executed": executed,
+        "artifacts": [
+            {
+                "dvc": p.dvc_path,
+                "verdict": p.verdict,
+                "reason": p.reason,
+                "outs": [str(o.path) for o in p.outs],
+                "objects": p.objects,
+                "present": p.present,
+                "total": p.total,
+                "cache_keys": p.cache_keys,
+                "unexpandable": p.unexpandable,
+                "workspace_bytes": p.workspace_bytes,
+                "cache_bytes": p.cache_bytes,
+            }
+            for p in plans
+        ],
+    }
+    click.echo(_json.dumps(out, indent=2))
+
+
+cmd = drop
