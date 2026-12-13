@@ -1002,8 +1002,13 @@ def push_dir_inner_blobs(
 
     from dvc.repo import Repo as DVCRepo
 
-    manifest_targets: list[str] = []      # ``.dir``-suffixed hashes
-    inner_targets: list[str] = []         # bare inner-blob hashes
+    from collections import defaultdict
+
+    # Group dir blobs by the remote each dir output is pinned to (its
+    # `outs[].remote`, else the caller's `remote`/default) so the gap-fill
+    # uploads to the same place DVC's repo.push routes that output —
+    # see specs/per-output-remote-routing.md.
+    targets_by_remote: dict = defaultdict(list)  # eff_remote -> [keys]
 
     try:
         root = Path(DVCRepo.find_root())
@@ -1023,7 +1028,8 @@ def push_dir_inner_blobs(
             md5_raw = raw_out.get("md5", "")
             if not md5_raw or not md5_raw.endswith(".dir"):
                 continue
-            manifest_targets.append(md5_raw)
+            eff_remote = raw_out.get("remote") or remote
+            targets_by_remote[eff_remote].append(md5_raw)
             bare = md5_raw[:-4]
             manifest_local = local_cache_dir / bare[:2] / (bare[2:] + ".dir")
             if not manifest_local.exists():
@@ -1036,50 +1042,50 @@ def push_dir_inner_blobs(
             for e in entries:
                 inner_md5 = e.get("md5")
                 if inner_md5:
-                    inner_targets.append(inner_md5)
+                    targets_by_remote[eff_remote].append(inner_md5)
 
-    if not (manifest_targets or inner_targets):
+    if not targets_by_remote:
         return 0, []
 
-    # Dedup while preserving order (some hashes may appear in multiple manifests).
-    all_targets = list(dict.fromkeys(manifest_targets + inner_targets))
-    remote_status = check_remote_cache_batch(
-        all_targets, remote=remote, jobs=jobs, progress=False,
-    )
-    missing = [h for h in all_targets if not remote_status.get(h, False)]
-    if not missing:
-        return 0, []
-
+    total_uploaded = 0
+    missing_locally: list[str] = []
     with DVCRepo() as repo:
-        remote_odb = repo.cloud.get_remote_odb(name=remote)
         local_odb = repo.cache.local
-
-        from_paths: list[str] = []
-        to_paths: list[str] = []
-        missing_locally: list[str] = []
-        for h in missing:
-            local = Path(local_odb.oid_to_path(h))
-            if not local.exists():
-                missing_locally.append(h)
+        for eff_remote, keys in targets_by_remote.items():
+            # Dedup while preserving order (a hash may appear in several manifests).
+            all_targets = list(dict.fromkeys(keys))
+            remote_status = check_remote_cache_batch(
+                all_targets, remote=eff_remote, jobs=jobs, progress=False,
+            )
+            missing = [h for h in all_targets if not remote_status.get(h, False)]
+            if not missing:
                 continue
-            from_paths.append(str(local))
-            to_paths.append(remote_odb.oid_to_path(h))
 
-        if not from_paths:
-            return 0, missing_locally
+            remote_odb = repo.cloud.get_remote_odb(name=eff_remote)
+            from_paths: list[str] = []
+            to_paths: list[str] = []
+            for h in missing:
+                local = Path(local_odb.oid_to_path(h))
+                if not local.exists():
+                    missing_locally.append(h)
+                    continue
+                from_paths.append(str(local))
+                to_paths.append(remote_odb.oid_to_path(h))
 
-        try:
-            remote_odb.fs.put(from_paths, to_paths)
-            return len(from_paths), missing_locally
-        except Exception:
-            count = 0
-            for src, dst in zip(from_paths, to_paths):
-                try:
-                    remote_odb.fs.put(src, dst)
-                    count += 1
-                except Exception:
-                    pass
-            return count, missing_locally
+            if not from_paths:
+                continue
+            try:
+                remote_odb.fs.put(from_paths, to_paths)
+                total_uploaded += len(from_paths)
+            except Exception:
+                for src, dst in zip(from_paths, to_paths, strict=False):
+                    try:
+                        remote_odb.fs.put(src, dst)
+                        total_uploaded += 1
+                    except Exception:
+                        pass
+
+    return total_uploaded, missing_locally
 
 
 def pull_hashes(
@@ -1506,17 +1512,21 @@ def materialize_targets(
             if not out.md5:
                 missing.append(f"{out.path} (no recorded hash)")
                 continue
+            # Route to this output's pinned `remote:` (a dropped dep lives where
+            # it was pushed), falling back to the caller's remote/default. See
+            # specs/per-output-remote-routing.md.
+            eff_remote = out.remote or remote
             out_path = dvc_dir / out.path
             if out.is_dir:
                 manifest_hash = f"{out.md5}.dir"
-                if not _fetch_blob(manifest_hash, remote):
+                if not _fetch_blob(manifest_hash, eff_remote):
                     missing.append(manifest_hash)
                     continue
                 cache_md5_dir = _local_cache_path(manifest_hash).parent.parent
                 manifest = read_dir_manifest(out.md5, cache_dir=cache_md5_dir)
                 dir_missing = False
                 for relpath, file_md5 in manifest.items():
-                    if not _fetch_blob(file_md5, remote):
+                    if not _fetch_blob(file_md5, eff_remote):
                         missing.append(file_md5)
                         dir_missing = True
                         continue
@@ -1526,7 +1536,7 @@ def materialize_targets(
                 if dir_missing:
                     continue
             else:
-                if not _fetch_blob(out.md5, remote):
+                if not _fetch_blob(out.md5, eff_remote):
                     missing.append(out.md5)
                     continue
                 if not out_path.exists():

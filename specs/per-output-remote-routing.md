@@ -1,6 +1,13 @@
 # Per-output `remote:` routing for `push` / `pull` / `run` auto-pull
 
-Origin: fallout from `dvx drop` (2026-12-13, relayed from crashes/ctbk via the disky-m3 session). `dvx drop` (`a038c30cd`) now honors each output's pinned `outs[].remote` when verifying a remote holds its objects. But dvx's own transfer layer (`src/dvx/cli/transfer.py`, `src/dvx/cache.py`) ignores that pin: `push`/`pull` take a single `-r/--remote` and route *every* object to it (default remote when unset). DVC records the pin; dvx doesn't act on it.
+Origin: fallout from `dvx drop` (2026-12-13, relayed from crashes/ctbk via the disky-m3 session). `dvx drop` (`a038c30cd`) now honors each output's pinned `outs[].remote` when verifying a remote holds its objects.
+
+> **Status (2026-12-13): primary contract met.** Empirically, dvx's `push`/`pull`/`fetch` delegate to DVC-native transfer (`dvx.Repo.push/pull/fetch` → `self._repo.*`), which **already routes per-output `remote:`** — verified with a two-local-remote repo: `dvx push` sent each output to its pinned remote, `dvx pull` (no `-r`) restored both from their pins (`tests/test_per_output_remote.py::TestNativePushPull`). So the original premise (that dvx transfer ignores the pin) held only for dvx's **custom** paths:
+> - `cache.materialize_targets` (`dvx run` auto-pull) — **fixed**: routes each output to `out.remote or remote`.
+> - `cache.push_dir_inner_blobs` (dir-gap backfill) — **fixed**: groups blobs by each dir output's pinned remote.
+> - **Residual (minor, not drop-critical):** the custom `-R ref` pull-to-cache (`pull_hashes`) and `-m/--meta-only` manifest fetch still use a single remote; a pinned output fetched *to cache at a historical ref* would use the default/`-r`, not the pin. The live-worktree `dvx pull` (DVC-native) is unaffected, so drop's "`dvx pull` restores, unchanged" contract holds. Left as a follow-up.
+
+The original framing (kept for history): dvx's own transfer layer ignores the pin — `push`/`pull` take a single `-r/--remote` and route every object to it. (True only of the custom paths above; the main path is DVC-native and does route.)
 
 ## Why it matters
 
