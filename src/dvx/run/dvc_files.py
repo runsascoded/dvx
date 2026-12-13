@@ -455,6 +455,7 @@ class OutputInfo:
     size: int | None = None
     is_dir: bool = False
     nfiles: int | None = None
+    remote: str | None = None
 
 
 @dataclass
@@ -623,6 +624,7 @@ def read_dvc_file(output_path: Path) -> DVCFileInfo | None:
                 size=raw.get("size"),
                 is_dir=is_dir_i,
                 nfiles=raw.get("nfiles"),
+                remote=raw.get("remote"),
             )
         )
 

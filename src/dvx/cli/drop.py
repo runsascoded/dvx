@@ -13,8 +13,13 @@ import click
 from dvx.gc import format_size
 
 
-def _resolve_remotes(remote: tuple, any_remote: bool) -> list:
-    """Required-remote list (names; ``None`` = default remote)."""
+def _resolve_override(remote: tuple, any_remote: bool) -> list | None:
+    """The explicit required-remote override, or ``None`` for per-output routing.
+
+    ``None`` lets each output require its own pinned ``remote:`` (else the
+    default remote). ``-r NAME`` (repeatable) or ``--any-remote`` overrides that
+    for every output.
+    """
     try:
         from dvc.repo import Repo as DVCRepo
 
@@ -33,10 +38,11 @@ def _resolve_remotes(remote: tuple, any_remote: bool) -> list:
         if not names:
             raise click.ClickException("no remotes configured")
         return list(names)
-    # Default remote (None resolves to core.remote inside dvc).
+    # No override: per-output pin, else the default remote. Only a hard error
+    # if there's no default AND some output needs it (checked at plan time).
     if default is None and not names:
         raise click.ClickException("no default remote configured (use -r NAME)")
-    return [None]
+    return None
 
 
 @click.command("drop")
@@ -85,7 +91,7 @@ def drop(
     except Exception as e:
         raise click.ClickException(f"not in a dvx/dvc repo: {e}") from e
 
-    remotes = _resolve_remotes(remote, any_remote)
+    override = _resolve_override(remote, any_remote)
 
     dvc_files = find_dvc_files(list(targets))
     if not dvc_files:
@@ -96,7 +102,7 @@ def drop(
         plans = plan(
             dvc_files,
             repo_path=root,
-            remotes=remotes,
+            override_remotes=override,
             any_remote=any_remote,
             allow_uncommitted=allow_uncommitted,
             discard_modified=discard_modified,
@@ -112,15 +118,12 @@ def drop(
         execute(plans, repo_path=root, workspace_only=workspace_only, cache_only=cache_only)
 
     if as_json:
-        _emit_json(plans, remotes=remotes, executed=executing)
+        _emit_json(plans, executed=executing)
     else:
-        _emit_text(plans, remotes=remotes, executed=executing)
+        _emit_text(plans, executed=executing)
 
 
-def _emit_text(plans: list, *, remotes: list, executed: bool) -> None:
-    from dvx.drop import _remotes_label
-
-    where = _remotes_label(remotes)
+def _emit_text(plans: list, *, executed: bool) -> None:
     verb_drop = "dropped" if executed else "would drop"
     ws_total = cache_total = 0
     for p in plans:
@@ -131,7 +134,7 @@ def _emit_text(plans: list, *, remotes: list, executed: bool) -> None:
             click.echo(
                 f"{verb_drop:<11} {p.dvc_path:<40} {n} {noun}  "
                 f"{format_size(p.workspace_bytes + p.cache_bytes):>10}  "
-                f"({where} ✓ {p.present}/{p.total}){stale}"
+                f"({p.remote_label} ✓ {p.present}/{p.total}){stale}"
             )
             ws_total += p.workspace_bytes
             cache_total += p.cache_bytes
@@ -148,19 +151,17 @@ def _emit_text(plans: list, *, remotes: list, executed: bool) -> None:
         click.echo("nothing to drop")
 
 
-def _emit_json(plans: list, *, remotes: list, executed: bool) -> None:
+def _emit_json(plans: list, *, executed: bool) -> None:
     import json as _json
 
-    from dvx.drop import _remotes_label
-
     out = {
-        "remotes": _remotes_label(remotes),
         "executed": executed,
         "artifacts": [
             {
                 "dvc": p.dvc_path,
                 "verdict": p.verdict,
                 "reason": p.reason,
+                "remotes": p.remote_label,
                 "outs": [str(o.path) for o in p.outs],
                 "objects": p.objects,
                 "present": p.present,

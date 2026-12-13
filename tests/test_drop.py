@@ -93,6 +93,25 @@ def _membership(present: set):
     return fn
 
 
+def _membership_by_remote(by_remote: dict):
+    """A fake MembershipFn whose answer depends on which remote is queried."""
+
+    def fn(needed: set, remote) -> set:
+        return set(needed) & set(by_remote.get(remote, set()))
+
+    return fn
+
+
+def _pin_remote(repo: Path, dvc: str, name: str) -> None:
+    """Set ``outs[0].remote`` on a ``.dvc`` file (as DVC records a pinned remote)."""
+    import yaml
+
+    p = repo / dvc
+    data = yaml.safe_load(p.read_text())
+    data["outs"][0]["remote"] = name
+    p.write_text(yaml.safe_dump(data, sort_keys=False))
+
+
 def _all(repo: Path) -> list[str]:
     return [str(p.relative_to(repo)) for p in repo.rglob("*.dvc") if ".dvc/" not in str(p)]
 
@@ -104,7 +123,7 @@ class TestCleanDrop:
         present = _objects(repo, "foo.txt.dvc", "d.dvc")
         plans = plan(
             ["foo.txt.dvc", "d.dvc"],
-            repo_path=repo, remotes=[None], membership_fn=_membership(present),
+            repo_path=repo, override_remotes=[None], membership_fn=_membership(present),
             all_dvc_files=["foo.txt.dvc", "d.dvc"],
         )
         assert [(p.dvc_path, p.verdict) for p in plans] == [
@@ -127,7 +146,7 @@ class TestCleanDrop:
     def test_workspace_only_keeps_cache(self, repo):
         present = _objects(repo, "foo.txt.dvc")
         plans = plan(
-            ["foo.txt.dvc"], repo_path=repo, remotes=[None],
+            ["foo.txt.dvc"], repo_path=repo, override_remotes=[None],
             membership_fn=_membership(present), workspace_only=True,
             all_dvc_files=_all(repo),
         )
@@ -142,7 +161,7 @@ class TestCleanDrop:
     def test_cache_only_keeps_workspace(self, repo):
         present = _objects(repo, "foo.txt.dvc")
         plans = plan(
-            ["foo.txt.dvc"], repo_path=repo, remotes=[None],
+            ["foo.txt.dvc"], repo_path=repo, override_remotes=[None],
             membership_fn=_membership(present), cache_only=True,
             all_dvc_files=["foo.txt.dvc"],
         )
@@ -160,7 +179,7 @@ class TestSkips:
         present = _objects(repo, "d.dvc")
         drop_one = sorted(present)[0]
         plans = plan(
-            ["d.dvc"], repo_path=repo, remotes=[None],
+            ["d.dvc"], repo_path=repo, override_remotes=[None],
             membership_fn=_membership(present - {drop_one}),
             all_dvc_files=_all(repo),
         )
@@ -175,7 +194,7 @@ class TestSkips:
         present = _objects(repo, "foo.txt.dvc")  # recorded version is backed up
         (repo / "foo.txt").write_text("locally edited, never added\n")
         plans = plan(
-            ["foo.txt.dvc"], repo_path=repo, remotes=[None],
+            ["foo.txt.dvc"], repo_path=repo, override_remotes=[None],
             membership_fn=_membership(present), all_dvc_files=_all(repo),
         )
         (p,) = plans
@@ -192,7 +211,7 @@ class TestSkips:
         (repo / "foo.txt").write_text("an older committed version\n")
         current_key = compute_md5(repo / "foo.txt")
         plans = plan(
-            ["foo.txt.dvc"], repo_path=repo, remotes=[None],
+            ["foo.txt.dvc"], repo_path=repo, override_remotes=[None],
             membership_fn=_membership(recorded | {current_key}),
             all_dvc_files=["foo.txt.dvc"],
         )
@@ -203,7 +222,7 @@ class TestSkips:
         present = _objects(repo, "foo.txt.dvc")
         (repo / "foo.txt").write_text("edited, nowhere else\n")
         plans = plan(
-            ["foo.txt.dvc"], repo_path=repo, remotes=[None],
+            ["foo.txt.dvc"], repo_path=repo, override_remotes=[None],
             membership_fn=_membership(present), discard_modified=True,
             all_dvc_files=["foo.txt.dvc"],
         )
@@ -215,7 +234,7 @@ class TestSkips:
         _add_file(repo, "bar.txt", "bar\n")
         present = _objects(repo, "bar.txt.dvc")
         plans = plan(
-            ["bar.txt.dvc"], repo_path=repo, remotes=[None],
+            ["bar.txt.dvc"], repo_path=repo, override_remotes=[None],
             membership_fn=_membership(present), all_dvc_files=_all(repo),
         )
         (p,) = plans
@@ -226,7 +245,7 @@ class TestSkips:
         _add_file(repo, "bar.txt", "bar\n")
         present = _objects(repo, "bar.txt.dvc")
         plans = plan(
-            ["bar.txt.dvc"], repo_path=repo, remotes=[None],
+            ["bar.txt.dvc"], repo_path=repo, override_remotes=[None],
             membership_fn=_membership(present), allow_uncommitted=True,
             all_dvc_files=_all(repo),
         )
@@ -243,7 +262,7 @@ class TestSkips:
         _git(repo, "commit", "-qm", "ghost")
         monkeypatch.setattr("dvx.cache._fetch_blob", lambda *a, **k: False)
         plans = plan(
-            ["ghost.dvc"], repo_path=repo, remotes=[None],
+            ["ghost.dvc"], repo_path=repo, override_remotes=[None],
             membership_fn=_membership(set()), all_dvc_files=_all(repo),
         )
         (p,) = plans
@@ -268,7 +287,7 @@ class TestSharedCache:
 
         present = _objects(r, "d1.dvc")
         plans = plan(
-            ["d1.dvc"], repo_path=r, remotes=[None],
+            ["d1.dvc"], repo_path=r, override_remotes=[None],
             membership_fn=_membership(present), all_dvc_files=_all(r),
         )
         (p,) = plans
@@ -284,6 +303,63 @@ class TestSharedCache:
         for k in present - shared_blob:
             assert not _cache_path(r, k).exists()
 
+class TestPerOutputRemote:
+    """Each output routes to its own pinned `remote:` when no -r override is given."""
+
+    def _repo(self, tmp_path, monkeypatch):
+        r = tmp_path / "repo"
+        _init_repo(r)
+        monkeypatch.chdir(r)
+        _add_file(r, "pub.txt", "public data\n")       # default remote
+        _add_file(r, "prv.txt", "private data\n")
+        _pin_remote(r, "prv.txt.dvc", "private")        # pinned to `private`
+        _commit_dvc(r)
+        return r
+
+    def test_each_output_checked_against_its_own_remote(self, tmp_path, monkeypatch):
+        r = self._repo(tmp_path, monkeypatch)
+        pub = _objects(r, "pub.txt.dvc")
+        prv = _objects(r, "prv.txt.dvc")
+        # `private` holds prv's bytes; the default remote holds pub's.
+        fn = _membership_by_remote({None: pub, "private": prv})
+        plans = plan(
+            ["pub.txt.dvc", "prv.txt.dvc"], repo_path=r,
+            override_remotes=None, membership_fn=fn, all_dvc_files=_all(r),
+        )
+        assert [(p.dvc_path, p.verdict, p.remote_label) for p in plans] == [
+            ("pub.txt.dvc", "drop", "<default>"),
+            ("prv.txt.dvc", "drop", "private"),
+        ]
+
+    def test_pinned_output_skips_when_only_default_holds_it(self, tmp_path, monkeypatch):
+        r = self._repo(tmp_path, monkeypatch)
+        pub = _objects(r, "pub.txt.dvc")
+        prv = _objects(r, "prv.txt.dvc")
+        # Everything lives on the default remote; `private` is empty.
+        fn = _membership_by_remote({None: pub | prv, "private": set()})
+        plans = plan(
+            ["pub.txt.dvc", "prv.txt.dvc"], repo_path=r,
+            override_remotes=None, membership_fn=fn, all_dvc_files=_all(r),
+        )
+        verdicts = {p.dvc_path: (p.verdict, p.reason) for p in plans}
+        assert verdicts["pub.txt.dvc"] == ("drop", "")
+        assert verdicts["prv.txt.dvc"] == ("skip", "1 object(s) not in private (push first)")
+
+    def test_explicit_remote_override_ignores_pin(self, tmp_path, monkeypatch):
+        r = self._repo(tmp_path, monkeypatch)
+        pub = _objects(r, "pub.txt.dvc")
+        prv = _objects(r, "prv.txt.dvc")
+        # Override everything to the default remote, which holds both.
+        fn = _membership_by_remote({None: pub | prv, "private": set()})
+        plans = plan(
+            ["prv.txt.dvc"], repo_path=r,
+            override_remotes=[None], membership_fn=fn, all_dvc_files=_all(r),
+        )
+        (p,) = plans
+        assert (p.verdict, p.remote_label) == ("drop", "<default>")
+
+
+class TestKeptCacheClosed:
     def test_kept_unexpandable_fails_cache_closed(self, tmp_path, monkeypatch):
         r = tmp_path / "repo"
         _init_repo(r)
@@ -299,7 +375,7 @@ class TestSharedCache:
 
         present = _objects(r, "foo.txt.dvc")
         plans = plan(
-            ["foo.txt.dvc"], repo_path=r, remotes=[None],
+            ["foo.txt.dvc"], repo_path=r, override_remotes=[None],
             membership_fn=_membership(present), all_dvc_files=_all(r),
         )
         (p,) = plans

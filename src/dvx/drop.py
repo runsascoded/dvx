@@ -39,6 +39,7 @@ class Out:
     is_dir: bool
     recorded_md5: str   # bare md5 (no ".dir" suffix) as recorded in the .dvc
     size: int | None    # recorded size (bytes), if known
+    remote: str | None  # this output's pinned `remote:` (None = default remote)
 
 
 @dataclass
@@ -52,6 +53,7 @@ class ArtifactPlan:
     objects: list[str] = field(default_factory=list)      # expanded, sorted
     present: int = 0                            # objects in required remote(s)
     total: int = 0                              # objects required
+    remote_label: str = ""                      # required remote(s), for display
     unexpandable: list[str] = field(default_factory=list)
     cache_keys: list[str] = field(default_factory=list)   # safe to delete
     workspace_bytes: int = 0
@@ -85,6 +87,7 @@ def _artifact_outs(dvc_file: Path) -> list[Out]:
                 is_dir=o.is_dir,
                 recorded_md5=o.md5,
                 size=o.size,
+                remote=o.remote,
             )
         )
     return outs
@@ -173,11 +176,24 @@ def default_membership(repo_path: Path, fresh: bool = True) -> MembershipFn:
 
 # ─── planner ────────────────────────────────────────────────────────────────
 
+def _req_remotes(out: Out, override: list | None) -> list:
+    """The remote(s) that must hold ``out``'s objects.
+
+    An explicit ``-r/--remote`` / ``--any-remote`` override (``override``)
+    applies to every output; otherwise each output requires its own pinned
+    ``remote:`` (if set) else the default remote — the same per-output routing
+    DVC records in ``outs[].remote``. See safety clause 3.
+    """
+    if override is not None:
+        return override
+    return [out.remote] if out.remote else [None]
+
+
 def plan(
     dvc_files: list[str],
     *,
     repo_path: Path,
-    remotes: list,
+    override_remotes: list | None = None,
     any_remote: bool = False,
     allow_uncommitted: bool = False,
     discard_modified: bool = False,
@@ -191,9 +207,11 @@ def plan(
     Args:
         dvc_files: the targeted ``.dvc`` files (repo-relative or absolute).
         repo_path: repo root.
-        remotes: required remotes (names; ``None`` = default remote). An object
-            counts as backed up if it is in ANY of them (``any_remote``) or in
-            ALL of them (otherwise).
+        override_remotes: an explicit required-remote list (names; ``None``
+            element = default remote) that overrides every output's pinned
+            ``remote:``. ``None`` (the default) routes each output to its own
+            pin, else the default remote. An object counts as backed up if it
+            is in ANY required remote (``any_remote``) or in ALL of them.
         allow_uncommitted: permit dropping even when the ``.dvc`` is
             uncommitted/modified (clause 2).
         discard_modified: drop a modified output whose current bytes exist in
@@ -216,7 +234,7 @@ def plan(
             dvc_abs = (repo_path / f).resolve()
         dvc_rel = _rel(dvc_abs, repo_path)
         plans.append(_plan_one(
-            dvc_abs, dvc_rel, repo_path=repo_path, remotes=remotes,
+            dvc_abs, dvc_rel, repo_path=repo_path, override=override_remotes,
             any_remote=any_remote, allow_uncommitted=allow_uncommitted,
             discard_modified=discard_modified, membership_fn=membership_fn,
         ))
@@ -224,7 +242,7 @@ def plan(
     # Clause 4: a cache object shared with a kept (non-dropped) artifact must
     # survive. Compute the kept universe's referenced objects, then subtract.
     if not workspace_only:
-        _assign_cache_keys(plans, repo_path=repo_path, remotes=remotes,
+        _assign_cache_keys(plans, repo_path=repo_path, override=override_remotes,
                            all_dvc_files=all_dvc_files or dvc_files)
 
     # Size accounting.
@@ -254,7 +272,7 @@ def _plan_one(
     dvc_rel: str,
     *,
     repo_path: Path,
-    remotes: list,
+    override: list | None,
     any_remote: bool,
     allow_uncommitted: bool,
     discard_modified: bool,
@@ -271,13 +289,29 @@ def _plan_one(
         return p
     p.outs = outs
 
-    # Expand the referenced-object set (clause 3 needs every inner blob).
-    objects, unexpandable = _expand({o.top_key for o in outs}, repo_path, remotes)
+    # Expand + check each output against its own required remote(s), since
+    # different outputs of one stage can pin different remotes (clause 3).
+    objects: set = set()
+    present: set = set()
+    missing_remotes: set = set()
+    all_remotes: set = set()
+    for o in outs:
+        req = _req_remotes(o, override)
+        all_remotes.add(_remotes_label(req))
+        o_objs, unexp = _expand({o.top_key}, repo_path, req)
+        objects |= o_objs
+        p.unexpandable.extend(unexp)
+        o_present = _present_in_required(o_objs, req, any_remote, membership_fn)
+        present |= o_present
+        if o_objs - o_present:
+            missing_remotes.add(_remotes_label(req))
     p.objects = sorted(objects)
     p.total = len(objects)
-    p.unexpandable = unexpandable
-    if unexpandable:
-        p.reason = f"unexpandable manifest ({len(unexpandable)}): " + ", ".join(unexpandable[:3])
+    p.present = len(present)
+    p.remote_label = ", ".join(sorted(all_remotes))
+
+    if p.unexpandable:
+        p.reason = f"unexpandable manifest ({len(p.unexpandable)}): " + ", ".join(p.unexpandable[:3])
         return p
 
     # Clause 2: committed & unmodified.
@@ -285,12 +319,10 @@ def _plan_one(
         p.reason = ".dvc uncommitted or modified (--allow-uncommitted to override)"
         return p
 
-    # Clause 3: every recorded object present in the required remote(s), fresh.
-    present = _present_in_required(objects, remotes, any_remote, membership_fn)
-    p.present = len(present)
+    # Clause 3: every recorded object present in its required remote(s), fresh.
     missing = objects - present
     if missing:
-        where = _remotes_label(remotes)
+        where = ", ".join(sorted(missing_remotes))
         p.reason = f"{len(missing)} object(s) not in {where} (push first)"
         return p
 
@@ -302,9 +334,10 @@ def _plan_one(
         if compute_md5(o.path) == o.recorded_md5:
             continue  # clean
         # Differs from committed. Its current bytes are safe only if their
-        # content hash is itself in the remote (an older committed version).
+        # content hash is itself in the output's remote (an older version).
+        req = _req_remotes(o, override)
         cur = _current_content_key(o)
-        backed_up = cur in _present_in_required({cur}, remotes, any_remote, membership_fn)
+        backed_up = cur in _present_in_required({cur}, req, any_remote, membership_fn)
         if backed_up or discard_modified:
             stale = True
             continue
@@ -344,21 +377,24 @@ def _remotes_label(remotes: list) -> str:
 
 
 def _assign_cache_keys(
-    plans: list[ArtifactPlan], *, repo_path: Path, remotes: list, all_dvc_files: list[str],
+    plans: list[ArtifactPlan], *, repo_path: Path, override: list | None, all_dvc_files: list[str],
 ) -> None:
     """Fill each dropped plan's ``cache_keys`` with objects no kept artifact uses."""
     dropped_rel = {p.dvc_path for p in plans if p.dropped}
-    kept_top: set = set()
-    kept_unexpandable = False
+    kept_objects: set = set()
+    unexp: list = []
     for f in all_dvc_files:
         dvc_abs = Path(f)
         if not dvc_abs.is_absolute():
             dvc_abs = (repo_path / f).resolve()
         if _rel(dvc_abs, repo_path) in dropped_rel:
             continue
+        # Expand each kept output against its own remote (manifests usually
+        # resolve from the local cache; the remote is the fallback).
         for o in _artifact_outs(dvc_abs):
-            kept_top.add(o.top_key)
-    kept_objects, unexp = _expand(kept_top, repo_path, remotes) if kept_top else (set(), [])
+            o_objs, o_unexp = _expand({o.top_key}, repo_path, _req_remotes(o, override))
+            kept_objects |= o_objs
+            unexp.extend(o_unexp)
     kept_unexpandable = bool(unexp)
 
     for p in plans:
