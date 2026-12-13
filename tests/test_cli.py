@@ -918,7 +918,7 @@ def test_status_unknown_status(runner, mixed_status_repo):
         "Try 'cli status --help' for help.",
         "",
         "Error: Invalid value: unknown status 'bogus' "
-        "(expected one of ['fresh', 'stale', 'missing', 'error', 'transitive'])",
+        "(expected one of ['fresh', 'stale', 'missing', 'dropped', 'error', 'transitive'])",
     ]
 
 

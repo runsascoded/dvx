@@ -209,8 +209,57 @@ def _mark_transitive_staleness(results: list[dict], target_list: list) -> None:
                 queue.append(dependent)
 
 
-STATUS_NAMES = ["fresh", "stale", "missing", "error", "transitive"]
-GROUP_ORDER = ["stale", "missing", "transitive", "error", "fresh"]
+STATUS_NAMES = ["fresh", "stale", "missing", "dropped", "error", "transitive"]
+GROUP_ORDER = ["stale", "missing", "dropped", "transitive", "error", "fresh"]
+
+
+def _reclassify_dropped(results: list[dict], repo_path: Path) -> None:
+    """Relabel ``missing`` outputs that a remote verifiably holds as ``dropped``.
+
+    A dropped output is workspace-absent with its ``.dvc`` intact and every
+    referenced object present in its required remote(s) (``dvx drop``'s
+    inverse) — restorable by ``dvx pull``, so it shouldn't read as data loss.
+    Each output routes to its own pinned ``remote:`` (else the default). Any
+    error leaves the result as ``missing`` (fail-safe). Modifies in place.
+    """
+    from dvx.drop import (
+        _artifact_outs,
+        _expand,
+        _present_in_required,
+        _remotes_label,
+        _req_remotes,
+        default_membership,
+    )
+
+    membership_fn = default_membership(repo_path)
+    for r in results:
+        if r["status"] != "missing":
+            continue
+        try:
+            tp = Path(r["path"])
+            dvc = tp if tp.suffix == ".dvc" else Path(str(tp) + ".dvc")
+            outs = _artifact_outs(dvc)
+            # Only a whole-output drop counts; a partially-present output isn't
+            # cleanly restorable and stays "missing".
+            if not outs or any(o.path.exists() for o in outs):
+                continue
+            labels: set[str] = set()
+            backed = True
+            for o in outs:
+                req = _req_remotes(o, None)
+                labels.add(_remotes_label(req))
+                objs, unexp = _expand({o.top_key}, repo_path, req)
+                if unexp:
+                    backed = False
+                    break
+                if objs - _present_in_required(objs, req, False, membership_fn):
+                    backed = False
+                    break
+            if backed:
+                r["status"] = "dropped"
+                r["reason"] = f"in {', '.join(sorted(labels))}"
+        except Exception:
+            continue  # fail-safe: leave as missing
 
 
 def _resolve_status_list(value: str | None) -> set[str] | None:
@@ -240,12 +289,13 @@ def _resolve_status_list(value: str | None) -> set[str] | None:
 @click.option("-G", "--no-group", is_flag=True, help="Don't group output by status.")
 @click.option("-j", "--jobs", type=int, default=None, help="Number of parallel workers.")
 @click.option("-N", "--no-transitive", is_flag=True, help="Hide transitively stale stages.")
+@click.option("-R", "--check-remote", is_flag=True, help="Relabel a missing output as `dropped` when a remote holds every object (adds remote I/O).")
 @click.option("-s", "--status", "status_filter", default=None, help="Show only these statuses (comma-sep, prefix-matched, e.g. 's,m').")
 @click.option("-v", "--verbose", is_flag=True, help="Show all files including fresh.")
 @click.option("-x", "--omit", default=None, help="Exclude these statuses (comma-sep, prefix-matched, e.g. 'm').")
 @click.option("--json", "as_json", is_flag=True, help="Output results as JSON.")
 @click.option("-y", "--yaml", "as_yaml", is_flag=True, help="Output detailed results as YAML (includes before/after hashes).")
-def status(targets, with_deps, no_group, jobs, no_transitive, status_filter, verbose, omit, as_json, as_yaml):
+def status(targets, with_deps, no_group, jobs, no_transitive, check_remote, status_filter, verbose, omit, as_json, as_yaml):
     """Check freshness status of artifacts.
 
     By default, only shows stale/missing files (like git status), grouped by status.
@@ -265,6 +315,7 @@ def status(targets, with_deps, no_group, jobs, no_transitive, status_filter, ver
         dvx status -y                # Detailed YAML with hashes
         dvx status -x m              # Hide missing files
         dvx status -s s,t            # Show only stale and transitive
+        dvx status -R                # Label remote-backed missing outputs as dropped
     """
     import json as json_module
     from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -302,6 +353,16 @@ def status(targets, with_deps, no_group, jobs, no_transitive, status_filter, ver
             for future in as_completed(futures):
                 results.append(future.result())
 
+    # Relabel remote-backed missing outputs as dropped (before transitive
+    # marking, so a restorable dropped upstream doesn't cascade staleness).
+    if check_remote and any(r["status"] == "missing" for r in results):
+        from dvc.repo import Repo as DVCRepo
+        try:
+            repo_root = Path(DVCRepo.find_root())
+        except Exception:
+            repo_root = Path(".")
+        _reclassify_dropped(results, repo_root)
+
     # Mark transitively stale stages (unless disabled)
     if not no_transitive:
         _mark_transitive_staleness(results, target_list)
@@ -316,7 +377,7 @@ def status(targets, with_deps, no_group, jobs, no_transitive, status_filter, ver
     if include is not None:
         visible = set(include)
     else:
-        visible = set(STATUS_NAMES) if verbose else {"stale", "missing", "error", "transitive"}
+        visible = set(STATUS_NAMES) if verbose else {"stale", "missing", "dropped", "error", "transitive"}
     visible -= exclude
 
     filtered = [r for r in results if r["status"] in visible]
@@ -338,6 +399,7 @@ def status(targets, with_deps, no_group, jobs, no_transitive, status_filter, ver
         "fresh": ("✓", "green"),
         "stale": ("✗", "red"),
         "missing": ("?", "magenta"),
+        "dropped": ("↓", "cyan"),
         "error": ("!", "red"),
         "transitive": ("⚠", "yellow"),
     }
@@ -374,6 +436,8 @@ def status(targets, with_deps, no_group, jobs, no_transitive, status_filter, ver
     parts = [f"Fresh: {counts['fresh']}", f"Stale: {counts['stale']}"]
     if counts["missing"]:
         parts.append(f"Missing: {counts['missing']}")
+    if counts["dropped"]:
+        parts.append(f"Dropped: {counts['dropped']}")
     if counts["transitive"]:
         parts.append(f"Transitively stale: {counts['transitive']}")
     if counts["error"]:

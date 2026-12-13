@@ -382,3 +382,47 @@ class TestKeptCacheClosed:
         assert p.verdict == "drop"
         assert p.cache_keys == []
         assert p.reason.endswith("cache kept (a kept dir manifest is unexpandable)")
+
+
+class TestStatusDropped:
+    """`dvx status -R` relabels a remote-backed missing output as `dropped`."""
+
+    def _dropped_repo(self, tmp_path, monkeypatch):
+        r = tmp_path / "repo"
+        _init_repo(r)
+        monkeypatch.chdir(r)
+        _add_file(r, "foo.txt", "hello\n")
+        _commit_dvc(r)
+        (r / "foo.txt").unlink()  # simulate a drop: workspace gone, .dvc kept
+        return r
+
+    def test_missing_but_remote_backed_becomes_dropped(self, tmp_path, monkeypatch):
+        from dvx.cli.status import _reclassify_dropped
+
+        r = self._dropped_repo(tmp_path, monkeypatch)
+        present = _objects(r, "foo.txt.dvc")
+        monkeypatch.setattr("dvx.drop.default_membership", lambda *a, **k: _membership(present))
+        results = [{"path": "foo.txt.dvc", "status": "missing", "reason": "output missing"}]
+        _reclassify_dropped(results, r)
+        assert results == [{"path": "foo.txt.dvc", "status": "dropped", "reason": "in <default>"}]
+
+    def test_missing_and_not_in_remote_stays_missing(self, tmp_path, monkeypatch):
+        from dvx.cli.status import _reclassify_dropped
+
+        r = self._dropped_repo(tmp_path, monkeypatch)
+        monkeypatch.setattr("dvx.drop.default_membership", lambda *a, **k: _membership(set()))
+        results = [{"path": "foo.txt.dvc", "status": "missing", "reason": "output missing"}]
+        _reclassify_dropped(results, r)
+        assert results[0]["status"] == "missing"
+
+    def test_present_output_not_reclassified(self, tmp_path, monkeypatch):
+        from dvx.cli.status import _reclassify_dropped
+
+        r = self._dropped_repo(tmp_path, monkeypatch)
+        (r / "foo.txt").write_text("hello\n")  # restore the workspace copy
+        present = _objects(r, "foo.txt.dvc")
+        monkeypatch.setattr("dvx.drop.default_membership", lambda *a, **k: _membership(present))
+        # A present output would not be "missing" in practice, but guard anyway.
+        results = [{"path": "foo.txt.dvc", "status": "missing", "reason": "output missing"}]
+        _reclassify_dropped(results, r)
+        assert results[0]["status"] == "missing"
