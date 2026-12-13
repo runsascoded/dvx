@@ -6,12 +6,25 @@
 >   its own pinned remote, else the default; `-r`/`--any-remote` override.
 > - `dvx status -R/--check-remote` (`eac2b5212`): relabels remote-backed
 >   `missing` outputs as `dropped` (flag-gated; status stays offline by default).
-> - `dvx run` already auto-pulls dropped inputs via `run-auto-pull` — but only
->   from the default/`-r` remote; correct restore of a *pinned* dropped output
->   needs **`specs/per-output-remote-routing.md`** (push/pull/run honoring the
->   pin). That is drop's "pull restores, unchanged" contract for pinned outputs.
-> - **Deferred:** APFS-exclusive byte accounting (logical sizes reported for
->   now); the real-data acceptance runs below.
+> - Per-output restore landed (`219552de1`, `specs/per-output-remote-routing.md`):
+>   `push`/`pull`/`fetch` route per-output `remote:` (DVC-native), and `dvx run`
+>   auto-pull + the dir-gap backfill now honor the pin too — so drop's "pull
+>   restores, unchanged" contract holds for pinned outputs without `-r`.
+> - APFS-exclusive byte accounting landed: freed bytes use `ATTR_CMNEXT_PRIVATESIZE`
+>   so a cache blob that is a reflink clone of its workspace file isn't
+>   double-counted (default drop = workspace allocation + cache *exclusive*;
+>   `-W`/`-C` report the dropped side's exclusive bytes). Fallback to allocated
+>   size off darwin.
+> - HTTP membership (`-r` against an http/https remote) now closes its aiohttp
+>   session (no more `Unclosed client session` noise on keyless HEAD checks).
+> - Kept-set scope fix: git-ignored `.dvc` files (e.g. scratch under `tmp/`) are
+>   excluded from the kept-universe, so a stale scratch `.dvc` with an
+>   unexpandable manifest no longer pins the whole cache closed; and when the
+>   cache *is* kept for an unexpandable kept manifest, the reason names the
+>   culprit `.dvc` + manifest.
+> - **Deferred:** the real-data acceptance runs below (crashes/ctbk, gated on
+>   Ryan's typed go); the `-R ref`/`-m meta-only` cache-fetch helpers still
+>   single-remote (noted in the routing spec).
 
 Origin: disky m3 laptop cleanup, 2026-12-12. The laptop is down to ~8 GiB free, and Ryan wants more project data living in the cloud (worked on via Batch / devboxes) rather than on the laptop. Two candidates are DVX-tracked and already pushed:
 

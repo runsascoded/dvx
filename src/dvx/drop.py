@@ -14,7 +14,9 @@ injectable ``membership_fn`` so freshness/HEAD behavior can be faked in tests;
 
 from __future__ import annotations
 
+import os as _os
 import subprocess
+import sys as _sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -136,6 +138,96 @@ def _logical_size(path: Path) -> int:
         return 0
 
 
+# ─── on-disk byte accounting (APFS clone-aware) ─────────────────────────────────
+#
+# DVX reflinks cache objects and workspace outputs to each other (shared APFS
+# blocks), so summing their logical sizes double-counts. Two measures:
+#   * allocated: actual blocks a file/tree occupies (st_blocks), shared or not —
+#     what is freed when *every* clone of that content is deleted.
+#   * exclusive: APFS ATTR_CMNEXT_PRIVATESIZE — blocks referenced by no other
+#     file, i.e. what deleting *this path alone* frees (≈0 for a clone whose twin
+#     survives).
+# Default drop (both sides) frees the content once: workspace allocated + cache
+# exclusive (≈0 for clones, full for an independent cache copy). `-W`/`-C` free
+# only one side, so each uses that side's exclusive size. See
+# specs/drop-verified-local-copies.md.
+
+_ATTR_BIT_MAP_COUNT = 5
+_ATTR_CMNEXT_PRIVATESIZE = 0x00000008
+_FSOPT_ATTR_CMN_EXTENDED = 0x00000020
+
+if _sys.platform == "darwin":
+    import ctypes as _ctypes
+    import struct as _struct
+
+    class _attrlist(_ctypes.Structure):
+        _fields_ = [
+            ("bitmapcount", _ctypes.c_ushort),
+            ("reserved", _ctypes.c_uint16),
+            ("commonattr", _ctypes.c_uint32),
+            ("volattr", _ctypes.c_uint32),
+            ("dirattr", _ctypes.c_uint32),
+            ("fileattr", _ctypes.c_uint32),
+            ("forkattr", _ctypes.c_uint32),
+        ]
+
+    try:
+        _libc = _ctypes.CDLL("libc.dylib", use_errno=True)
+    except OSError:
+        _libc = None
+else:
+    _libc = None
+
+
+def _private_size_file(path: Path) -> int | None:
+    """APFS exclusive (not-shared-with-clones) allocated bytes for a file.
+
+    ``None`` off darwin or on any failure, so callers fall back to allocated
+    size.
+    """
+    if _libc is None:
+        return None
+    al = _attrlist(_ATTR_BIT_MAP_COUNT, 0, 0, 0, 0, 0, _ATTR_CMNEXT_PRIVATESIZE)
+    buf = _ctypes.create_string_buffer(64)
+    rc = _libc.getattrlist(
+        _ctypes.c_char_p(_os.fspath(path).encode()), _ctypes.byref(al),
+        buf, _ctypes.c_size_t(len(buf)), _ctypes.c_ulong(_FSOPT_ATTR_CMN_EXTENDED),
+    )
+    if rc != 0:
+        return None
+    return _struct.unpack("<Q", buf.raw[4:12])[0]
+
+
+def _alloc1(path: Path) -> int:
+    """Allocated bytes of a single file (st_blocks·512, else logical)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return 0
+    blocks = getattr(st, "st_blocks", None)
+    return blocks * 512 if blocks is not None else st.st_size
+
+
+def _allocated_size(path: Path) -> int:
+    """Blocks a file or tree occupies (0 if absent); clones counted at full."""
+    if not path.exists():
+        return 0
+    if path.is_dir():
+        return sum(_alloc1(p) for p in path.rglob("*") if p.is_file())
+    return _alloc1(path)
+
+
+def _exclusive_size(path: Path) -> int:
+    """Bytes freed by deleting this path alone: APFS private size where
+    available, else allocated (0 if absent)."""
+    if not path.exists():
+        return 0
+    if path.is_dir():
+        return sum(_exclusive_size(p) for p in path.rglob("*") if p.is_file())
+    ps = _private_size_file(path)
+    return ps if ps is not None else _alloc1(path)
+
+
 # ─── membership (default, real-remote) ─────────────────────────────────────────
 
 _NON_LISTABLE = ("http", "https", "webdav", "webdavs")
@@ -245,17 +337,25 @@ def plan(
         _assign_cache_keys(plans, repo_path=repo_path, override=override_remotes,
                            all_dvc_files=all_dvc_files or dvc_files)
 
-    # Size accounting.
+    # Size accounting (APFS clone-aware; see the byte-accounting helpers above).
     for p in plans:
         if not p.dropped:
             continue
         if not cache_only:
-            p.workspace_bytes = sum(_logical_size(o.path) for o in p.outs)
+            # Workspace freed: when both sides drop, the content's full
+            # allocation (cache blobs are clones of these, freed with them);
+            # workspace-only, the exclusive bytes (≈0 if the kept cache is a
+            # clone).
+            p.workspace_bytes = sum(
+                (_exclusive_size(o.path) if workspace_only else _allocated_size(o.path))
+                for o in p.outs
+            )
         if not workspace_only:
+            # Cache freed: exclusive bytes only — a cache blob cloned to a
+            # (deleted or kept) workspace file frees nothing extra; an
+            # independent copy frees its full size.
             p.cache_bytes = sum(
-                _cache_path(repo_path, k).stat().st_size
-                for k in p.cache_keys
-                if _cache_path(repo_path, k).exists()
+                _exclusive_size(_cache_path(repo_path, k)) for k in p.cache_keys
             )
     return plans
 
@@ -382,31 +482,34 @@ def _assign_cache_keys(
     """Fill each dropped plan's ``cache_keys`` with objects no kept artifact uses."""
     dropped_rel = {p.dvc_path for p in plans if p.dropped}
     kept_objects: set = set()
-    unexp: list = []
+    unexp_source: tuple[str, str] | None = None   # (kept .dvc rel, unexpandable key)
     for f in all_dvc_files:
         dvc_abs = Path(f)
         if not dvc_abs.is_absolute():
             dvc_abs = (repo_path / f).resolve()
-        if _rel(dvc_abs, repo_path) in dropped_rel:
+        rel = _rel(dvc_abs, repo_path)
+        if rel in dropped_rel:
             continue
         # Expand each kept output against its own remote (manifests usually
         # resolve from the local cache; the remote is the fallback).
         for o in _artifact_outs(dvc_abs):
             o_objs, o_unexp = _expand({o.top_key}, repo_path, _req_remotes(o, override))
             kept_objects |= o_objs
-            unexp.extend(o_unexp)
-    kept_unexpandable = bool(unexp)
+            if o_unexp and unexp_source is None:
+                unexp_source = (rel, o_unexp[0])
 
     for p in plans:
         if not p.dropped:
             continue
-        if kept_unexpandable:
+        if unexp_source is not None:
             # A kept manifest's members are unknown — can't prove a candidate
-            # blob isn't one of them. Fail closed on the cache side only.
+            # blob isn't one of them. Fail closed on the cache side only, and
+            # name the culprit so it can be investigated (e.g. a stale scratch
+            # `.dvc`).
+            src, key = unexp_source
             p.cache_keys = []
-            if p.reason:
-                p.reason += "; "
-            p.reason += "cache kept (a kept dir manifest is unexpandable)"
+            note = f"cache kept (unexpandable manifest {key} in kept {src})"
+            p.reason = f"{p.reason}; {note}" if p.reason else note
             continue
         p.cache_keys = sorted(set(p.objects) - kept_objects)
 

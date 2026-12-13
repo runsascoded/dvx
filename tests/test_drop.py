@@ -15,8 +15,10 @@ from pathlib import Path
 import pytest
 
 from dvx.drop import (
+    _allocated_size,
     _artifact_outs,
     _cache_path,
+    _exclusive_size,
     _expand,
     execute,
     plan,
@@ -381,7 +383,7 @@ class TestKeptCacheClosed:
         (p,) = plans
         assert p.verdict == "drop"
         assert p.cache_keys == []
-        assert p.reason.endswith("cache kept (a kept dir manifest is unexpandable)")
+        assert p.reason == f"cache kept (unexpandable manifest {bogus}.dir in kept ghost.dvc)"
 
 
 class TestStatusDropped:
@@ -426,3 +428,141 @@ class TestStatusDropped:
         results = [{"path": "foo.txt.dvc", "status": "missing", "reason": "output missing"}]
         _reclassify_dropped(results, r)
         assert results[0]["status"] == "missing"
+
+
+# ─── byte accounting (APFS clone-aware) ─────────────────────────────────────────
+
+def _reflink_supported(tmp_path: Path) -> bool:
+    a = tmp_path / "_rl_a"
+    b = tmp_path / "_rl_b"
+    a.write_bytes(b"x" * 4096)
+    rc = subprocess.run(
+        ["cp", "--reflink=always", str(a), str(b)],
+        capture_output=True,
+    ).returncode
+    a.unlink(missing_ok=True)
+    b.unlink(missing_ok=True)
+    return rc == 0
+
+
+_BIG = b"abcd" * 65536  # 256 KiB, large enough to occupy real blocks
+
+
+class TestByteSizing:
+    def test_standalone_file_allocated_equals_exclusive(self, tmp_path):
+        """A file sharing blocks with nothing: both measures == its allocation."""
+        f = tmp_path / "solo.dat"
+        f.write_bytes(_BIG)
+        alloc = _allocated_size(f)
+        assert alloc >= len(_BIG)
+        assert _exclusive_size(f) == alloc
+
+    def test_both_sides_count_a_clone_once(self, tmp_path, monkeypatch):
+        """Default drop frees the content once: a cache blob that is a reflink
+        clone of its workspace file contributes 0 (no double-count)."""
+        if not _reflink_supported(tmp_path):
+            pytest.skip("filesystem has no reflink/clone support")
+        r = tmp_path / "repo"
+        _init_repo(r)
+        monkeypatch.chdir(r)
+        (r / "big.dat").write_bytes(_BIG)
+        from dvx.cache import add_to_cache
+        add_to_cache("big.dat")
+        _commit_dvc(r)
+
+        key = _artifact_outs(r / "big.dat.dvc")[0].top_key
+        blob = _cache_path(r, key)
+        # Force the workspace file to share blocks with its cache blob (clone
+        # from the read-only blob, which DVC stores 0444).
+        (r / "big.dat").unlink()
+        subprocess.run(
+            ["cp", "--reflink=always", str(blob), str(r / "big.dat")], check=True,
+        )
+
+        present = _objects(r, "big.dat.dvc")
+        plans = plan(
+            ["big.dat.dvc"], repo_path=r, override_remotes=[None],
+            membership_fn=_membership(present), all_dvc_files=["big.dat.dvc"],
+        )
+        p = plans[0]
+        assert p.verdict == "drop"
+        assert p.cache_bytes == 0                        # cloned → nothing extra
+        assert p.workspace_bytes == _allocated_size(r / "big.dat")
+        assert p.workspace_bytes + p.cache_bytes < 2 * len(_BIG)  # not doubled
+
+    def test_cache_only_frees_nothing_while_workspace_clone_kept(self, tmp_path, monkeypatch):
+        """`-C` on a clone frees ~0: the kept workspace file still holds the blocks."""
+        if not _reflink_supported(tmp_path):
+            pytest.skip("filesystem has no reflink/clone support")
+        r = tmp_path / "repo"
+        _init_repo(r)
+        monkeypatch.chdir(r)
+        (r / "big.dat").write_bytes(_BIG)
+        from dvx.cache import add_to_cache
+        add_to_cache("big.dat")
+        _commit_dvc(r)
+
+        key = _artifact_outs(r / "big.dat.dvc")[0].top_key
+        blob = _cache_path(r, key)
+        (r / "big.dat").unlink()
+        subprocess.run(
+            ["cp", "--reflink=always", str(blob), str(r / "big.dat")], check=True,
+        )
+
+        present = _objects(r, "big.dat.dvc")
+        plans = plan(
+            ["big.dat.dvc"], repo_path=r, override_remotes=[None],
+            membership_fn=_membership(present), all_dvc_files=["big.dat.dvc"],
+            cache_only=True,
+        )
+        p = plans[0]
+        assert (p.workspace_bytes, p.cache_bytes) == (0, 0)
+
+
+# ─── kept-set scope (git-ignored exclusion + unexpandable culprit) ──────────────
+
+class TestKeptSetScope:
+    def test_without_ignored_filters_ignored_dvc(self, repo):
+        """`_without_ignored` drops git-ignored `.dvc` paths, keeps the rest."""
+        from dvx.cli.drop import _without_ignored
+
+        (repo / ".gitignore").write_text("tmp/\n")
+        (repo / "tmp").mkdir()
+        (repo / "tmp" / "scratch.dvc").write_text("outs: []\n")
+        paths = ["foo.txt.dvc", "tmp/scratch.dvc", "d.dvc"]
+        assert _without_ignored(paths, repo) == ["foo.txt.dvc", "d.dvc"]
+
+    def test_unexpandable_kept_manifest_names_culprit(self, repo):
+        """A kept `.dvc` with an unexpandable `.dir` keeps the cache closed, and
+        the skip reason names the offending `.dvc` and manifest (not a generic
+        message)."""
+        ghost_key = "0" * 32 + ".dir"
+        (repo / "ghost.dvc").write_text(
+            f"outs:\n- md5: {ghost_key}\n  size: 1\n  nfiles: 1\n  path: ghost\n"
+        )
+        present = _objects(repo, "foo.txt.dvc")
+        plans = plan(
+            ["foo.txt.dvc"], repo_path=repo, override_remotes=[None],
+            membership_fn=_membership(present),
+            all_dvc_files=["foo.txt.dvc", "ghost.dvc"],
+        )
+        p = plans[0]
+        assert p.verdict == "drop"
+        assert p.cache_keys == []
+        assert p.reason == f"cache kept (unexpandable manifest {ghost_key} in kept ghost.dvc)"
+
+    def test_tracked_kept_manifest_still_protects_shared_cache(self, repo):
+        """Sanity: a kept artifact that *is* expandable still constrains the
+        cache (clause 4) — the fix narrows the kept-set, it doesn't disable it."""
+        # Drop foo only; keep d. d's inner blobs must stay (they're d's), but
+        # foo shares none with d, so foo's own blob is freeable.
+        present = _objects(repo, "foo.txt.dvc", "d.dvc")
+        plans = plan(
+            ["foo.txt.dvc"], repo_path=repo, override_remotes=[None],
+            membership_fn=_membership(present),
+            all_dvc_files=["foo.txt.dvc", "d.dvc"],
+        )
+        p = plans[0]
+        foo_key = next(iter(_objects(repo, "foo.txt.dvc")))
+        assert p.verdict == "drop"
+        assert p.cache_keys == [foo_key]

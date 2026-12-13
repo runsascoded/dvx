@@ -45,6 +45,31 @@ def _resolve_override(remote: tuple, any_remote: bool) -> list | None:
     return None
 
 
+def _without_ignored(paths: list[str], root) -> list[str]:
+    """Drop git-ignored paths from ``paths``.
+
+    So a scratch ``.dvc`` under an ignored dir (``tmp/``) isn't treated as a
+    kept artifact. Returns ``paths`` unchanged if git can't answer (not a repo,
+    git missing). ``git check-ignore`` echoes each ignored input verbatim.
+    """
+    if not paths:
+        return paths
+    import subprocess
+
+    try:
+        r = subprocess.run(
+            ["git", "check-ignore", "--stdin"],
+            input="\n".join(paths), cwd=root,
+            capture_output=True, text=True, check=False,
+        )
+    except OSError:
+        return paths
+    if r.returncode not in (0, 1):  # 128: not a git repo / error — keep all
+        return paths
+    ignored = {line for line in r.stdout.splitlines() if line}
+    return [p for p in paths if p not in ignored]
+
+
 @click.command("drop")
 @click.option("--allow-uncommitted", is_flag=True, help="Drop even when the `.dvc` is uncommitted/modified.")
 @click.option("--any-remote", is_flag=True, help="An object is backed up if ANY required remote holds it (default: all).")
@@ -96,7 +121,12 @@ def drop(
     dvc_files = find_dvc_files(list(targets))
     if not dvc_files:
         raise click.ClickException(f"no .dvc files found for: {', '.join(targets)}")
-    all_dvc_files = find_dvc_files(None)
+    # The kept-universe (artifacts whose cache objects must be preserved)
+    # excludes git-ignored `.dvc` files: a stale scratch `.dvc` under an ignored
+    # dir (e.g. tmp/) must not pin the whole cache closed — and if its manifest
+    # is unexpandable it otherwise blocks every drop. Explicit TARGETS are
+    # unaffected (dropping an ignored path is the caller's choice).
+    all_dvc_files = _without_ignored(find_dvc_files(None), root)
 
     try:
         plans = plan(
