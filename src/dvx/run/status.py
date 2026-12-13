@@ -245,24 +245,33 @@ def get_artifact_hash_cached(
             current_mtime = stat.st_mtime
             current_size = stat.st_size
         elif path.is_dir():
-            # For directories, use max mtime of all files (not dir mtime, which
-            # only changes when files are added/removed, not when contents change)
-            current_mtime = 0.0
+            # Key on the max mtime over the tree's files AND directories, plus
+            # total size. A file edit advances that file's mtime; adding or
+            # removing an entry advances its parent directory's own mtime. Keying
+            # on file mtimes alone missed removing a non-newest file (e.g. a
+            # stale zero-byte `.tmp`): max file mtime and total size both stay
+            # put, so `status` returned the old hash until an unrelated file was
+            # touched. Including directory mtimes catches add/remove at any depth.
+            current_mtime = path.stat().st_mtime
             current_size = 0
             for f in path.rglob("*"):
-                if f.is_file():
+                try:
                     fstat = f.stat()
-                    current_mtime = max(current_mtime, fstat.st_mtime)
+                except OSError:
+                    continue  # broken symlink / racing removal — skip
+                current_mtime = max(current_mtime, fstat.st_mtime)
+                if f.is_file():
                     current_size += fstat.st_size
         else:
             return None, 0, False
     except FileNotFoundError:
         return None, 0, False
 
-    # Check cache
+    # Check cache. Compare size too: an in-place edit that changes a file's size
+    # without advancing its mtime would otherwise reuse a stale hash.
     cached = db.get(path_str)
-    if cached is not None and cached.mtime == current_mtime:
-        # Cache hit - mtime unchanged, assume hash is still valid
+    if cached is not None and cached.mtime == current_mtime and cached.size == current_size:
+        # Cache hit - mtime and size unchanged, assume hash is still valid
         return cached.hash, cached.size, True
 
     # Cache miss - compute hash
