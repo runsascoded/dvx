@@ -1255,12 +1255,36 @@ def check_remote_cache_batch(
             if pbar:
                 pbar.close()
 
+            _close_http_session(remote_odb)
+
     except Exception:
         # Fallback to sequential if parallel fails
         for h in unique_hashes:
             results[h] = check_remote_cache(h, remote)
 
     return results
+
+
+def _close_http_session(odb) -> None:
+    """Close an http/https remote ODB's lazily-opened aiohttp session.
+
+    fsspec's ``HTTPFileSystem`` caches an ``aiohttp.ClientSession`` on first
+    request and only closes it from ``__del__``, which emits a noisy
+    ``Unclosed client session`` warning when the ODB is created per call (as
+    the drop membership HEAD path does). Close it eagerly; no-op for other
+    protocols or when no session was opened.
+    """
+    try:
+        fsspec_fs = getattr(odb.fs, "fs", None)
+        if fsspec_fs is None or type(fsspec_fs).__name__ != "HTTPFileSystem":
+            return
+        loop = getattr(fsspec_fs, "loop", None)
+        session = getattr(fsspec_fs, "_session", None)
+        if loop is not None and session is not None:
+            type(fsspec_fs).close_session(loop, session)
+            fsspec_fs._session = None
+    except Exception:
+        pass
 
 
 def get_transfer_status(
