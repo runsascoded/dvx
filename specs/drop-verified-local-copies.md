@@ -25,6 +25,11 @@
 >   `symlink`/`hardlink` `cache.type` the scratch workspace file *is* the cache
 >   object, so ignored `.dvc` stay kept (an unset type is DVC's default
 >   reflink/copy — safe to exclude).
+> - Nested-checkout pruning: `find_dvc_files(None)` (the repo-wide scan) now
+>   skips any subdir with a `.git` file/dir (nested worktree / submodule / repo)
+>   — each is its own DVC project with its own cache, so its `.dvc` must not
+>   pin this cache. (General fix; also correct for repo-wide push/pull/gc.)
+>   Surfaced by ctbk: 11 `wt/` worktrees were pinning 661 shared objects.
 > - **Deferred:** the real-data acceptance runs below (crashes/ctbk, gated on
 >   Ryan's typed go); the `-R ref`/`-m meta-only` cache-fetch helpers still
 >   single-remote (noted in the routing spec).

@@ -793,11 +793,23 @@ def find_dvc_files(
                             dvc_files.append(str(f))
         return dvc_files
     else:
-        # Find all .dvc files in repo (exclude .dvc directory and cache)
-        return [
-            str(f) for f in Path(root).rglob("*.dvc")
-            if f.is_file() and ".dvc/" not in str(f)
-        ]
+        # Find all .dvc files in THIS checkout. Prune the internal .dvc/ dir
+        # (cache, tmp, …) and any nested git worktree / repo / submodule — a
+        # subdir containing a `.git` file or dir. Each nested checkout is its
+        # own DVC project with its own cache root, so its `.dvc` files are not
+        # part of this repo's artifact set (and must not pin this cache for
+        # `dvx drop`). The root itself is never pruned.
+        out: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in (".dvc", ".git")
+                and not os.path.exists(os.path.join(dirpath, d, ".git"))
+            ]
+            out.extend(
+                os.path.join(dirpath, fn) for fn in filenames if fn.endswith(".dvc")
+            )
+        return out
 
 
 def collect_dir_manifest_hashes(dvc_files: list[str]) -> tuple[list[str], int]:
