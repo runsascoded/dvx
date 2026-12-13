@@ -30,8 +30,15 @@
 >   — each is its own DVC project with its own cache, so its `.dvc` must not
 >   pin this cache. (General fix; also correct for repo-wide push/pull/gc.)
 >   Surfaced by ctbk: 11 `wt/` worktrees were pinning 661 shared objects.
-> - **Deferred:** the real-data acceptance runs below (crashes/ctbk, gated on
->   Ryan's typed go); the `-R ref`/`-m meta-only` cache-fetch helpers still
+> - **Acceptance done (ctbk, live):** `dvx drop -f -r ctbk-ro s3` freed 2.6 GB
+>   (workspace 991.5 MB, cache 1.6 GB): 2331 outputs dropped, 3 skips. By `du`,
+>   `s3/` 1.0 GB → 10 MB and `.dvc/cache` 3.0 GB → 598 MB; free disk 24 GB → 28 GB.
+>   Restore verified: `dvx pull -r ctbk-ro s3/ctbk/stations/meta_hists/in_202504.parquet
+>   s3/ctbk/normalized/201406` ("4 file(s) fetched, 3 file(s) added") — file md5
+>   matches its `.dvc`, the dir's two files sum to its `.dvc` size (21367020), and
+>   `dvx status` reports Fresh: 2, Stale: 0.
+> - **Deferred:** the crashes `njdot/data` acceptance run (gated on Ryan's typed
+>   go in that session); the `-R ref`/`-m meta-only` cache-fetch helpers still
 >   single-remote (noted in the routing spec).
 
 Origin: disky m3 laptop cleanup, 2026-12-12. The laptop is down to ~8 GiB free, and Ryan wants more project data living in the cloud (worked on via Batch / devboxes) rather than on the laptop. Two candidates are DVX-tracked and already pushed:
