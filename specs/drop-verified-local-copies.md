@@ -1,5 +1,18 @@
 # `dvx drop`: free a live artifact's local bytes once a remote holds every object
 
+> **Status (2026-12-13):** core implemented on branch `drop`.
+> - `dvx drop` (`932fdd4d1`): planner + CLI + safety clauses 1–4, 12 tests.
+> - Per-output `remote:` routing (`a038c30cd`): each output verified against
+>   its own pinned remote, else the default; `-r`/`--any-remote` override.
+> - `dvx status -R/--check-remote` (`eac2b5212`): relabels remote-backed
+>   `missing` outputs as `dropped` (flag-gated; status stays offline by default).
+> - `dvx run` already auto-pulls dropped inputs via `run-auto-pull` — but only
+>   from the default/`-r` remote; correct restore of a *pinned* dropped output
+>   needs **`specs/per-output-remote-routing.md`** (push/pull/run honoring the
+>   pin). That is drop's "pull restores, unchanged" contract for pinned outputs.
+> - **Deferred:** APFS-exclusive byte accounting (logical sizes reported for
+>   now); the real-data acceptance runs below.
+
 Origin: disky m3 laptop cleanup, 2026-12-12. The laptop is down to ~8 GiB free, and Ryan wants more project data living in the cloud (worked on via Batch / devboxes) rather than on the laptop. Two candidates are DVX-tracked and already pushed:
 
 - crashes `njdot/data`: 1,290 tracked NJDOT zips, 1.27 GiB exclusive. The local DVX cache is only 22 MiB, so the workspace files are the only local copies. Default remote `public` (anonymous HTTP, `crashes-data.hccs.dev`); writes go to `r2`.
