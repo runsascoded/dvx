@@ -233,7 +233,7 @@ def _exclusive_size(path: Path) -> int:
 _NON_LISTABLE = ("http", "https", "webdav", "webdavs")
 
 
-def default_membership(repo_path: Path, fresh: bool = True) -> MembershipFn:
+def default_membership(repo_path: Path | None, fresh: bool = True) -> MembershipFn:
     """Build the real-remote :data:`MembershipFn`.
 
     Listable remotes (s3/r2/gs/ssh/local) answer from a single fresh recursive

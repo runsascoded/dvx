@@ -16,6 +16,7 @@ from dvx.gc import (
     get_referenced_hashes,
     list_cache_blobs,
     parse_duration,
+    partition_by_remote,
 )
 
 
@@ -410,7 +411,10 @@ def test_gc_keep_safe_by_default_retains_local_only_blob(tmp_path, monkeypatch):
 
     repo, cache_dir = _cli_repo_3_versions(tmp_path)
     # Remote holds only _V1 (superseded, backed); _V2 (superseded) is local-only.
-    monkeypatch.setattr("dvx.comm.remote_objects", lambda r, fresh=False: {_V1})
+    monkeypatch.setattr(
+        "dvx.comm.remote_objects",
+        lambda remote=None, repo_path=None, fresh=False: {_V1},
+    )
     os.chdir(repo)
 
     result = CliRunner().invoke(cli, ["gc", "--keep", "1", "-f"])
@@ -475,3 +479,44 @@ def test_gc_keep_safe_default_requires_a_remote(tmp_path):
         return cache_dir / md5[:2] / md5[2:]
 
     assert (blob(_V1).exists(), blob(_V2).exists(), blob(_V3).exists()) == (True, True, True)
+
+
+def test_partition_by_remote_heads_non_listable(monkeypatch):
+    """A non-listable remote (http/https) is checked by per-object HEAD, never by
+    a whole-remote listing — which raises for http remotes (the empty-message
+    `--safe: remote check failed:` ctbk hit against `ctbk-ro`). Only the deletable
+    keys are HEADed; `remote_objects` (the listing) is never called."""
+    import dvx.cache as cache_mod
+    import dvx.comm as comm_mod
+
+    class _FS:
+        protocol = "https"
+
+    class _ODB:
+        fs = _FS()
+
+    present_on_remote = "a" * 32
+    absent_on_remote = "b" * 32
+    heads_seen: list = []
+
+    def fake_head_batch(keys, remote, progress=False):
+        heads_seen.append((tuple(sorted(keys)), remote))
+        return {k: (k == present_on_remote) for k in keys}
+
+    def no_listing(*a, **k):  # pragma: no cover - must never run
+        raise AssertionError("listing path taken for a non-listable remote")
+
+    monkeypatch.setattr(cache_mod, "_get_remote_odb", lambda r: _ODB())
+    monkeypatch.setattr(cache_mod, "check_remote_cache_batch", fake_head_batch)
+    monkeypatch.setattr(comm_mod, "remote_objects", no_listing)
+
+    deletable = [
+        (present_on_remote, 10, Path("/x/a")),
+        (absent_on_remote, 20, Path("/x/b")),
+    ]
+    in_remote, not_in_remote = partition_by_remote(deletable, ["ctbk-ro"], fresh=True)
+
+    assert in_remote == [(present_on_remote, 10, Path("/x/a"))]
+    assert not_in_remote == [(absent_on_remote, 20, Path("/x/b"))]
+    # Exactly one HEAD batch over both deletable keys; no listing.
+    assert heads_seen == [((present_on_remote, absent_on_remote), "ctbk-ro")]

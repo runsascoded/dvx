@@ -322,22 +322,36 @@ def partition_by_remote(
     deletable: list[tuple[str, int, Path]],
     remotes: list[str | None],
     fresh: bool = False,
+    repo_path: Path | None = None,
 ) -> tuple[list[tuple[str, int, Path]], list[tuple[str, int, Path]]]:
-    """Split deletable blobs into (in_remote, not_in_remote) by membership
-    in ANY of ``remotes`` (each listed once via `dvx.comm.remote_objects`,
-    which caches listings under ``.dvc/tmp/comm/``).
+    """Split deletable blobs into (in_remote, not_in_remote) by membership in
+    ANY of ``remotes``.
+
+    Uses ``dvx drop``'s shared membership path (:func:`dvx.drop.default_membership`):
+    listable remotes (s3/r2/gs/ssh/local) answer from one fresh recursive listing,
+    non-listable ones (http/https/webdav) by per-object HEAD. The HEAD path is why
+    ``gc --safe`` works against an http remote (e.g. ``ctbk-ro``) that can't be
+    ``ls``-ed — the old whole-remote listing raised there. Only the deletable keys
+    are checked (not the whole remote), and a key found in an earlier remote isn't
+    re-queried in later ones.
 
     Backs ``dvx gc --safe``: only ``in_remote`` may be deleted; the rest are
     unpushed and unrecoverable — report and skip.
     """
-    from dvx.comm import remote_objects
+    from dvx.drop import default_membership
 
-    remote_keys: set[str] = set()
+    membership = default_membership(repo_path, fresh=fresh)
+    needed = {b[0] for b in deletable}
+    present: set[str] = set()
     for r in remotes:
-        remote_keys.update(remote_objects(r, fresh=fresh))
+        if not needed:
+            break
+        got = membership(needed, r)
+        present |= got
+        needed -= got
 
-    in_remote = [b for b in deletable if b[0] in remote_keys]
-    not_in_remote = [b for b in deletable if b[0] not in remote_keys]
+    in_remote = [b for b in deletable if b[0] in present]
+    not_in_remote = [b for b in deletable if b[0] not in present]
     return in_remote, not_in_remote
 
 

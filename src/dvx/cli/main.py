@@ -146,6 +146,15 @@ cli.add_command(diff)
 # =============================================================================
 
 
+def _fmt_exc(e) -> str:
+    """``str(e)``, or ``TypeName: str(e)`` when the message is empty — some fs
+    errors (e.g. a bare ``NotImplementedError`` from a non-listable remote's
+    ``ls``) stringify to ``''``, which would otherwise print nothing after the
+    colon."""
+    s = str(e)
+    return s if s else type(e).__name__
+
+
 def _safe_remote_error(e, *, explicit):
     """Message for a `--safe` remote check that couldn't run (no remote
     configured, or unreachable — e.g. an expired SSO token).
@@ -155,10 +164,10 @@ def _safe_remote_error(e, *, explicit):
     whole point is to fail loud here instead of deleting local-only blobs.
     """
     if explicit:
-        return f"--safe: remote check failed: {e}"
+        return f"--safe: remote check failed: {_fmt_exc(e)}"
     return (
         f"gc is safe by default on --keep/--older-than and could not verify a "
-        f"remote ({e}); push first, or pass --unsafe to delete local-only blobs."
+        f"remote ({_fmt_exc(e)}); push first, or pass --unsafe to delete local-only blobs."
     )
 
 
@@ -360,7 +369,7 @@ def gc(targets, all_branches, all_commits, cloud, force, jobs, keep, dry, older_
         try:
             deletable, skipped = partition_by_remote(deletable, safe_remotes, fresh=True)
         except Exception as e:
-            raise click.ClickException(f"--safe: remote check failed: {e}") from e
+            raise click.ClickException(f"--safe: remote check failed: {_fmt_exc(e)}") from e
 
         _gc_delete(deletable, force, dry, skipped=skipped)
         return
