@@ -254,6 +254,41 @@ class TestSkips:
         (p,) = plans
         assert p.verdict == "drop"
 
+    def test_git_tracked_output_skips(self, repo):
+        # An output committed to git directly (not just its `.dvc`): dropping
+        # the workspace copy would register as a git deletion, so skip it.
+        _git(repo, "add", "-f", "foo.txt")
+        _git(repo, "commit", "-qm", "track foo.txt in git too")
+        present = _objects(repo, "foo.txt.dvc")
+        plans = plan(
+            ["foo.txt.dvc"], repo_path=repo, override_remotes=[None],
+            membership_fn=_membership(present), all_dvc_files=_all(repo),
+        )
+        (p,) = plans
+        assert p.verdict == "skip"
+        assert p.reason == "git-tracked output(s): foo.txt"
+        # Nothing removed on a skip.
+        execute(plans, repo_path=repo)
+        assert (repo / "foo.txt").is_file()
+
+    def test_git_tracked_output_cache_only_still_drops(self, repo):
+        # `-C` frees only the cache, never the workspace, so a git-tracked
+        # output is no obstacle — its committed bytes stay on disk.
+        _git(repo, "add", "-f", "foo.txt")
+        _git(repo, "commit", "-qm", "track foo.txt in git too")
+        present = _objects(repo, "foo.txt.dvc")
+        plans = plan(
+            ["foo.txt.dvc"], repo_path=repo, override_remotes=[None],
+            membership_fn=_membership(present), cache_only=True,
+            all_dvc_files=["foo.txt.dvc"],
+        )
+        (p,) = plans
+        assert p.verdict == "drop"
+        execute(plans, repo_path=repo, cache_only=True)
+        assert (repo / "foo.txt").is_file()
+        (blob,) = present
+        assert not _cache_path(repo, blob).exists()
+
     def test_unexpandable_manifest_skips(self, repo, monkeypatch):
         # A .dvc whose dir manifest is absent from cache and unfetchable.
         bogus = "deadbeef" * 4  # 32 hex

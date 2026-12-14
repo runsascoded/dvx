@@ -120,6 +120,34 @@ def _is_committed_clean(dvc_rel: str, repo_path: Path) -> bool:
     return r.stdout.strip() == ""
 
 
+def _git_tracked_outs(outs: list[Out], repo_path: Path) -> list[str]:
+    """Repo-relative paths of ``outs`` that git also tracks directly.
+
+    A DVX output is normally git-ignored; one that is *also* committed to git
+    (its own bytes, not just the ``.dvc``) must not be dropped on the workspace
+    side — ``rm``/``rmtree`` would register as a git deletion. ``git ls-files``
+    lists tracked files, so a file output appears under its own path and a
+    directory output under the tracked files beneath it; either case marks the
+    output as git-tracked.
+    """
+    if not outs:
+        return []
+    rels = [_rel(o.path, repo_path) for o in outs]
+    r = subprocess.run(
+        ["git", "ls-files", "-z", "--", *rels],
+        cwd=repo_path, capture_output=True, text=True, check=False,
+    )
+    if r.returncode != 0:
+        return []
+    tracked = [t for t in r.stdout.split("\0") if t]
+    hit: list[str] = []
+    for rel in rels:
+        prefix = rel.rstrip("/") + "/"
+        if any(t == rel or t.startswith(prefix) for t in tracked):
+            hit.append(rel)
+    return hit
+
+
 def _cache_path(root: Path, key: str) -> Path:
     """Local cache path for an object key (``.dir`` suffix preserved)."""
     is_dir = key.endswith(".dir")
@@ -328,7 +356,8 @@ def plan(
         plans.append(_plan_one(
             dvc_abs, dvc_rel, repo_path=repo_path, override=override_remotes,
             any_remote=any_remote, allow_uncommitted=allow_uncommitted,
-            discard_modified=discard_modified, membership_fn=membership_fn,
+            discard_modified=discard_modified, cache_only=cache_only,
+            membership_fn=membership_fn,
         ))
 
     # Clause 4: a cache object shared with a kept (non-dropped) artifact must
@@ -376,6 +405,7 @@ def _plan_one(
     any_remote: bool,
     allow_uncommitted: bool,
     discard_modified: bool,
+    cache_only: bool,
     membership_fn: MembershipFn,
 ) -> ArtifactPlan:
     p = ArtifactPlan(dvc_path=dvc_rel)
@@ -388,6 +418,16 @@ def _plan_one(
         p.reason = "no committed output (placeholder or empty)"
         return p
     p.outs = outs
+
+    # An output can be committed to git directly (its own bytes, not just the
+    # `.dvc`). Dropping the workspace copy would then register as a git
+    # deletion, so skip — unless we're only freeing the cache (`-C`), which
+    # leaves the workspace untouched.
+    if not cache_only:
+        tracked = _git_tracked_outs(outs, repo_path)
+        if tracked:
+            p.reason = "git-tracked output(s): " + ", ".join(tracked[:3])
+            return p
 
     # Expand + check each output against its own required remote(s), since
     # different outputs of one stage can pin different remotes (clause 3).
